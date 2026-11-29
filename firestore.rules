@@ -8,7 +8,17 @@ service cloud.firestore {
 
     function isFamilyMember(familyId) {
       return isSignedIn() &&
+        exists(/databases/$(database)/documents/families/$(familyId)) &&
         request.auth.uid in get(/databases/$(database)/documents/families/$(familyId)).data.memberIds;
+    }
+
+    function isJoiningSelf() {
+      return isSignedIn() &&
+        !(request.auth.uid in resource.data.memberIds) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds']) &&
+        request.resource.data.memberIds.hasAll(resource.data.memberIds) &&
+        request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1 &&
+        request.auth.uid in request.resource.data.memberIds;
     }
 
     match /users/{userId} {
@@ -18,8 +28,13 @@ service cloud.firestore {
 
     match /families/{familyId} {
       allow read: if isSignedIn();
-      allow create: if isSignedIn();
-      allow update: if isSignedIn();
+      allow create: if isSignedIn() &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.auth.uid in request.resource.data.memberIds;
+      allow update: if (isSignedIn() &&
+          request.auth.uid in resource.data.memberIds &&
+          request.resource.data.ownerId == resource.data.ownerId) ||
+        isJoiningSelf();
       allow delete: if isSignedIn() && resource.data.ownerId == request.auth.uid;
 
       match /locations/{userId} {
@@ -28,7 +43,9 @@ service cloud.firestore {
       }
 
       match /history/{docId} {
-        allow read, create, delete: if isFamilyMember(familyId);
+        allow read, delete: if isFamilyMember(familyId);
+        allow create: if isFamilyMember(familyId) &&
+          request.resource.data.uid == request.auth.uid;
       }
 
       match /places/{placeId} {
@@ -36,7 +53,9 @@ service cloud.firestore {
       }
 
       match /alerts/{alertId} {
-        allow read, create: if isFamilyMember(familyId);
+        allow read: if isFamilyMember(familyId);
+        allow create: if isFamilyMember(familyId) &&
+          request.resource.data.senderId == request.auth.uid;
       }
     }
   }
