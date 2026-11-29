@@ -12,7 +12,6 @@ import androidx.core.app.NotificationManagerCompat
 import com.google.android.gms.location.Geofence
 import com.google.android.gms.location.GeofencingEvent
 import com.google.firebase.auth.FirebaseAuth
-import com.muzrc.keluargamy360.KeluargaApp
 import com.muzrc.keluargamy360.MainActivity
 import com.muzrc.keluargamy360.data.local.SecureStorage
 import com.muzrc.keluargamy360.data.repository.LocationRepository
@@ -21,6 +20,7 @@ import com.muzrc.keluargamy360.util.PrivateZoneLogHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class GeofenceReceiver : BroadcastReceiver() {
 
@@ -50,6 +50,12 @@ class GeofenceReceiver : BroadcastReceiver() {
 
         for (geofence in triggeringGeofences) {
             val placeName = geofence.requestId
+            val privatePlace = privatePlaces.find { it.name == placeName }
+            val familyPlace = if (privatePlace == null) familyPlaces.find { it.name == placeName } else null
+
+            // Abaikan geofence lapuk/sudah dipadam supaya zon peribadi lama tidak terbocor ke keluarga
+            if (privatePlace == null && familyPlace == null) continue
+
             val eventKey = "${placeName}_$transition"
             val lastTriggered = cooldownPrefs.getLong(eventKey, 0L)
 
@@ -57,29 +63,28 @@ class GeofenceReceiver : BroadcastReceiver() {
             if (now - lastTriggered < 600_000L) continue
             cooldownPrefs.edit().putLong(eventKey, now).apply()
 
-            val localMsg = if (isEnter) {
-                "Anda telah tiba di zon selamat: $placeName."
-            } else {
-                "Anda telah keluar dari zon selamat: $placeName."
-            }
-            val familyMsg = if (isEnter) {
-                "[MASUK] $userName telah tiba di zon selamat: $placeName."
-            } else {
-                "[KELUAR] $userName telah keluar dari zon selamat: $placeName."
-            }
-
-            showGeofenceNotification(context, placeName, localMsg)
-
-            val privatePlace = privatePlaces.find { it.name == placeName }
             if (privatePlace != null) {
-                // Rekod terus ke fail .txt tempatan (tidak dihantar ke pelayan keluarga)
+                val localMsg = if (isEnter) {
+                    "Anda telah tiba di zon peribadi: $placeName."
+                } else {
+                    "Anda telah keluar dari zon peribadi: $placeName."
+                }
+                showGeofenceNotification(context, "Zon Peribadi: $placeName", localMsg)
                 statePrefs.edit().putBoolean("inside_${privatePlace.placeId}", isEnter).apply()
                 PrivateZoneLogHelper.appendEvent(context, placeName, isEnter)
-            } else {
-                val familyPlace = familyPlaces.find { it.name == placeName }
-                if (familyPlace != null) {
-                    statePrefs.edit().putBoolean("inside_${familyPlace.placeId}", isEnter).apply()
+            } else if (familyPlace != null) {
+                val localMsg = if (isEnter) {
+                    "Anda telah tiba di zon selamat: $placeName."
+                } else {
+                    "Anda telah keluar dari zon selamat: $placeName."
                 }
+                val familyMsg = if (isEnter) {
+                    "[MASUK] $userName telah tiba di zon selamat: $placeName."
+                } else {
+                    "[KELUAR] $userName telah keluar dari zon selamat: $placeName."
+                }
+                showGeofenceNotification(context, "Kemas Kini Zon: $placeName", localMsg)
+                statePrefs.edit().putBoolean("inside_${familyPlace.placeId}", isEnter).apply()
                 pendingFamilyAlerts.add(familyMsg)
             }
         }
@@ -89,7 +94,9 @@ class GeofenceReceiver : BroadcastReceiver() {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     for (msg in pendingFamilyAlerts) {
-                        locationRepo.postFamilyAlert(type = "GEOFENCE", message = msg)
+                        withTimeoutOrNull(4500L) {
+                            locationRepo.postFamilyAlert(type = "GEOFENCE", message = msg)
+                        }
                     }
                 } finally {
                     pendingResult.finish()
@@ -116,7 +123,7 @@ class GeofenceReceiver : BroadcastReceiver() {
         val soundUri = NotificationSoundHelper.getGeofenceSoundUri(context)
         val builder = NotificationCompat.Builder(context, NotificationSoundHelper.getGeofenceChannelId(context))
             .setSmallIcon(android.R.drawable.ic_dialog_map)
-            .setContentTitle("Kemas Kini Zon: $title")
+            .setContentTitle(title)
             .setContentText(body)
             .setPriority(if (soundUri != null) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
             .setAutoCancel(true)
