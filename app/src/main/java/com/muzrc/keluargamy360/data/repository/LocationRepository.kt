@@ -13,12 +13,19 @@ import com.muzrc.keluargamy360.util.CryptoHelper
 import com.muzrc.keluargamy360.util.OfflineRouteQueueHelper
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import kotlin.math.abs
 
 class LocationRepository(
     private val secureStorage: SecureStorage,
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance()
 ) {
+    private var lastUserMetaUid: String? = null
+    private var lastUserMetaBattery: Int = -1
+    private var lastUserMetaCharging: Boolean? = null
+    private var lastUserMetaUpdateMs: Long = 0L
+    private var lastHistoryCleanupMs: Long = 0L
+
     suspend fun uploadEncryptedLocation(
         latitude: Double,
         longitude: Double,
@@ -43,6 +50,13 @@ class LocationRepository(
             updatedAt = now
         )
 
+        val shouldUpdateUserMeta = lastUserMetaUid != uid ||
+            lastUserMetaCharging != isCharging ||
+            lastUserMetaBattery < 0 ||
+            abs(batteryLevel - lastUserMetaBattery) >= USER_META_BATTERY_STEP ||
+            (batteryLevel < 20 && batteryLevel != lastUserMetaBattery) ||
+            (now - lastUserMetaUpdateMs) >= USER_META_UPDATE_INTERVAL_MS
+
         return try {
             withTimeout(4000L) {
                 db.collection("families").document(familyId)
@@ -50,14 +64,20 @@ class LocationRepository(
                     .set(locationDoc, SetOptions.merge())
                     .await()
 
-                db.collection("users").document(uid)
-                    .update(
-                        mapOf(
-                            "batteryLevel" to batteryLevel,
-                            "isCharging" to isCharging,
-                            "lastSeen" to now
-                        )
-                    ).await()
+                if (shouldUpdateUserMeta) {
+                    db.collection("users").document(uid)
+                        .update(
+                            mapOf(
+                                "batteryLevel" to batteryLevel,
+                                "isCharging" to isCharging,
+                                "lastSeen" to now
+                            )
+                        ).await()
+                    lastUserMetaUid = uid
+                    lastUserMetaBattery = batteryLevel
+                    lastUserMetaCharging = isCharging
+                    lastUserMetaUpdateMs = now
+                }
             }
             true
         } catch (e: Exception) {
@@ -97,7 +117,7 @@ class LocationRepository(
             return false
         }
 
-        return try {
+        val saved = try {
             val enc = CryptoHelper.encrypt("$latitude|$longitude", masterKey)
             val point = EncryptedHistoryPoint(
                 uid = uid,
@@ -111,18 +131,6 @@ class LocationRepository(
                     .add(point)
                     .await()
             }
-
-            // Padam rekod sejarah lebih lama daripada 7 hari menggunakan indeks tunggal automatik
-            val cutoff = System.currentTimeMillis() - SEVEN_DAYS_MS
-            val oldDocs = db.collection("families").document(familyId)
-                .collection("history")
-                .whereLessThan("timestamp", cutoff)
-                .limit(20)
-                .get()
-                .await()
-            for (doc in oldDocs.documents) {
-                doc.reference.delete()
-            }
             true
         } catch (e: Exception) {
             if (context != null) {
@@ -134,6 +142,48 @@ class LocationRepository(
                 )
             }
             false
+        }
+
+        if (saved) {
+            // Pembersihan rekod > 7 hari diasingkan dan hanya dijalankan maksimum sekali setiap 12 jam
+            maybeCleanupOldHistory(familyId, System.currentTimeMillis(), context)
+        }
+        return saved
+    }
+
+    private suspend fun maybeCleanupOldHistory(
+        familyId: String,
+        now: Long,
+        context: Context?
+    ) {
+        val prefs = context?.getSharedPreferences(REPO_PREFS_NAME, Context.MODE_PRIVATE)
+        val prefKey = "last_history_cleanup_$familyId"
+        val lastCleanup = maxOf(
+            lastHistoryCleanupMs,
+            prefs?.getLong(prefKey, 0L) ?: 0L
+        )
+        if (now - lastCleanup < HISTORY_CLEANUP_INTERVAL_MS) return
+
+        runCatching {
+            val cutoff = now - SEVEN_DAYS_MS
+            withTimeout(4000L) {
+                val oldDocs = db.collection("families").document(familyId)
+                    .collection("history")
+                    .whereLessThan("timestamp", cutoff)
+                    .limit(50)
+                    .get()
+                    .await()
+
+                if (!oldDocs.isEmpty) {
+                    val batch = db.batch()
+                    for (doc in oldDocs.documents) {
+                        batch.delete(doc.reference)
+                    }
+                    batch.commit().await()
+                }
+            }
+            lastHistoryCleanupMs = now
+            prefs?.edit()?.putLong(prefKey, now)?.apply()
         }
     }
 
@@ -321,5 +371,9 @@ class LocationRepository(
 
     companion object {
         private const val SEVEN_DAYS_MS = 7L * 86_400_000L
+        private const val HISTORY_CLEANUP_INTERVAL_MS = 12L * 3_600_000L
+        private const val USER_META_UPDATE_INTERVAL_MS = 300_000L
+        private const val USER_META_BATTERY_STEP = 5
+        private const val REPO_PREFS_NAME = "keluargamy360_repo_prefs"
     }
 }
