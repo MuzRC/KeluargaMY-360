@@ -55,10 +55,13 @@ object RoadDistanceHelper {
 
     private data class CacheEntry(
         val estimate: RoadRouteEstimate,
-        val cachedAtMs: Long
+        val cachedAtMs: Long,
+        val ttlMs: Long
     )
 
-    private const val CACHE_TTL_MS = 120_000L // Simpan cache 2 minit untuk jimat data & bateri
+    private const val SUCCESS_CACHE_TTL_MS = 120_000L // Simpan cache berjaya selama 2 minit
+    private const val FAILURE_COOLDOWN_MS = 30_000L   // Tempoh bertenang 30s jika OSRM gagal/luar talian
+    private const val MAX_CACHE_ENTRIES = 120
     private val routeCache = ConcurrentHashMap<String, CacheEntry>()
 
     fun computeStraightLine(
@@ -79,7 +82,7 @@ object RoadDistanceHelper {
     /**
      * Mengira jarak sebenar melalui jalan raya dan anggaran masa memandu menggunakan OSRM
      * (percuma tanpa kunci API). Jika tiada internet atau tamat tempoh, jatuh balik secara automatik
-     * kepada kiraan garis lurus supaya paparan sentiasa pantas.
+     * kepada kiraan garis lurus berserta tempoh bertenang 30s supaya tidak membazir rangkaian.
      */
     suspend fun getRoadEstimate(
         myLat: Double,
@@ -104,7 +107,7 @@ object RoadDistanceHelper {
 
         val now = System.currentTimeMillis()
         routeCache[cacheKey]?.let { entry ->
-            if ((now - entry.cachedAtMs) < CACHE_TTL_MS) {
+            if ((now - entry.cachedAtMs) < entry.ttlMs) {
                 return entry.estimate
             }
         }
@@ -136,24 +139,47 @@ object RoadDistanceHelper {
                             val firstRoute = routes.getJSONObject(0)
                             val roadMeters = firstRoute.optDouble("distance", -1.0).toFloat()
                             val durationSec = firstRoute.optDouble("duration", -1.0).toFloat()
-                            if (roadMeters >= 0f) {
+                            if (roadMeters.isFinite() && roadMeters >= 0f) {
                                 val estimate = RoadRouteEstimate(
                                     distanceMeters = roadMeters,
-                                    durationSeconds = if (durationSec >= 0f) durationSec else null,
+                                    durationSeconds = if (durationSec.isFinite() && durationSec >= 0f) durationSec else null,
                                     isRoadDistance = true
                                 )
-                                routeCache[cacheKey] = CacheEntry(estimate, now)
+                                putCacheEntry(cacheKey, estimate, System.currentTimeMillis(), SUCCESS_CACHE_TTL_MS)
                                 return@withContext estimate
                             }
                         }
                     }
                 }
+                putCacheEntry(cacheKey, straight, System.currentTimeMillis(), FAILURE_COOLDOWN_MS)
                 straight
             } catch (_: Exception) {
+                putCacheEntry(cacheKey, straight, System.currentTimeMillis(), FAILURE_COOLDOWN_MS)
                 straight
             } finally {
                 conn?.disconnect()
             }
         }
+    }
+
+    private fun putCacheEntry(
+        key: String,
+        estimate: RoadRouteEstimate,
+        nowMs: Long,
+        ttlMs: Long
+    ) {
+        if (routeCache.size >= MAX_CACHE_ENTRIES) {
+            val iter = routeCache.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next().value
+                if ((nowMs - entry.cachedAtMs) >= entry.ttlMs) {
+                    iter.remove()
+                }
+            }
+            if (routeCache.size >= MAX_CACHE_ENTRIES) {
+                routeCache.clear()
+            }
+        }
+        routeCache[key] = CacheEntry(estimate, nowMs, ttlMs)
     }
 }
