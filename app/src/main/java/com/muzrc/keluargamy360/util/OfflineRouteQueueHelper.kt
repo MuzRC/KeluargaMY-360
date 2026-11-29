@@ -22,6 +22,9 @@ object OfflineRouteQueueHelper {
     private const val MAX_AGE_MS = 7L * 86_400_000L // 7 hari
     private val lock = Any()
 
+    // Cache memori supaya semakan peekAll() tidak baca & tulis cakera berulang kali
+    private var cachedItems: MutableList<QueuedRoutePoint>? = null
+
     fun isNetworkAvailable(context: Context): Boolean {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -43,10 +46,11 @@ object OfflineRouteQueueHelper {
         longitude: Double,
         timestamp: Long
     ) {
+        if (!latitude.isFinite() || !longitude.isFinite()) return
         synchronized(lock) {
             try {
                 val cutoff = System.currentTimeMillis() - MAX_AGE_MS
-                val items = loadValidItemsLocked(context, cutoff)
+                val (items, _) = loadValidItemsLocked(context, cutoff)
 
                 // Elak duplikasi cap masa yang sama
                 if (items.any { it.timestamp == timestamp && it.uid == uid }) return
@@ -62,10 +66,11 @@ object OfflineRouteQueueHelper {
                 )
 
                 val trimmed = if (items.size > MAX_QUEUE_POINTS) {
-                    items.takeLast(MAX_QUEUE_POINTS)
+                    items.takeLast(MAX_QUEUE_POINTS).toMutableList()
                 } else {
                     items
                 }
+                cachedItems = trimmed
                 saveItemsLocked(context, trimmed)
             } catch (_: Exception) {
             }
@@ -76,8 +81,11 @@ object OfflineRouteQueueHelper {
         synchronized(lock) {
             return try {
                 val cutoff = System.currentTimeMillis() - MAX_AGE_MS
-                val valid = loadValidItemsLocked(context, cutoff)
-                saveItemsLocked(context, valid)
+                val (valid, didPruneExpired) = loadValidItemsLocked(context, cutoff)
+                // Hanya tulis semula ke cakera jika benar-benar ada titik luput (> 7 hari) dibuang
+                if (didPruneExpired) {
+                    saveItemsLocked(context, valid)
+                }
                 valid.toList()
             } catch (_: Exception) {
                 emptyList()
@@ -90,15 +98,35 @@ object OfflineRouteQueueHelper {
         synchronized(lock) {
             try {
                 val cutoff = System.currentTimeMillis() - MAX_AGE_MS
-                val remaining = loadValidItemsLocked(context, cutoff)
-                    .filterNot { it.timestamp in uploadedTimestamps }
-                saveItemsLocked(context, remaining)
+                val (current, didPruneExpired) = loadValidItemsLocked(context, cutoff)
+                val beforeSize = current.size
+                val remaining = current.filterNot { it.timestamp in uploadedTimestamps }.toMutableList()
+                if (didPruneExpired || remaining.size != beforeSize) {
+                    cachedItems = remaining
+                    saveItemsLocked(context, remaining)
+                }
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun loadValidItemsLocked(context: Context, cutoffMs: Long): MutableList<QueuedRoutePoint> {
+    private fun loadValidItemsLocked(
+        context: Context,
+        cutoffMs: Long
+    ): Pair<MutableList<QueuedRoutePoint>, Boolean> {
+        val loaded = cachedItems ?: readFromDiskLocked(context).also { cachedItems = it }
+        val beforeSize = loaded.size
+        if (beforeSize == 0) return loaded to false
+
+        val valid = loaded.filter { it.timestamp >= cutoffMs }.toMutableList()
+        val didPrune = valid.size != beforeSize
+        if (didPrune) {
+            cachedItems = valid
+        }
+        return valid to didPrune
+    }
+
+    private fun readFromDiskLocked(context: Context): MutableList<QueuedRoutePoint> {
         val file = File(context.filesDir, QUEUE_FILE_NAME)
         if (!file.exists()) return mutableListOf()
 
@@ -110,12 +138,11 @@ object OfflineRouteQueueHelper {
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val ts = obj.optLong("timestamp", 0L)
-            if (ts < cutoffMs) continue
             val uid = obj.optString("uid", "")
             val familyId = obj.optString("familyId", "")
             val lat = obj.optDouble("latitude", Double.NaN)
             val lng = obj.optDouble("longitude", Double.NaN)
-            if (uid.isNotBlank() && familyId.isNotBlank() && !lat.isNaN() && !lng.isNaN()) {
+            if (uid.isNotBlank() && familyId.isNotBlank() && lat.isFinite() && lng.isFinite()) {
                 result.add(QueuedRoutePoint(uid, familyId, lat, lng, ts))
             }
         }
@@ -124,10 +151,14 @@ object OfflineRouteQueueHelper {
 
     private fun saveItemsLocked(context: Context, items: List<QueuedRoutePoint>) {
         val file = File(context.filesDir, QUEUE_FILE_NAME)
+        val tmpFile = File(context.filesDir, "$QUEUE_FILE_NAME.tmp")
+
         if (items.isEmpty()) {
             if (file.exists()) file.delete()
+            if (tmpFile.exists()) tmpFile.delete()
             return
         }
+
         val arr = JSONArray()
         for (item in items) {
             arr.put(
@@ -140,6 +171,13 @@ object OfflineRouteQueueHelper {
                 }
             )
         }
-        file.writeText(arr.toString())
+
+        val serialized = arr.toString()
+        // Penulisan atomik melalui fail sementara supaya tidak rosak jika aplikasi terhenti tiba-tiba
+        tmpFile.writeText(serialized)
+        if (!tmpFile.renameTo(file)) {
+            file.writeText(serialized)
+            tmpFile.delete()
+        }
     }
 }
