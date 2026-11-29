@@ -120,11 +120,14 @@ class LocationTrackingService : Service(), SensorEventListener {
     private var sentStopWarningToDriver: Boolean = false
     private var sentExtendedStopToFamily: Boolean = false
     private var lastExtendedStopAlertMs: Long = 0L
+    private var stopAlertExtraDelayMs: Long = 0L
     private var walkingDetectedStartMs: Long = 0L
     private var stopSnoozeReceiver: BroadcastReceiver? = null
 
     // Mod Active Viewing (GPS 2.5s automatik luput selepas 10 minit)
     private var familyWatchListener: ListenerRegistration? = null
+    private var listeningFamilyId: String? = null
+    private var listeningUid: String? = null
     @Volatile private var activeViewingUntilMs: Long = 0L
 
     override fun onCreate() {
@@ -330,6 +333,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                     if (movedDistance >= 60f) {
                         sentStopWarningToDriver = false
                         sentExtendedStopToFamily = false
+                        stopAlertExtraDelayMs = 0L
                     }
                     if (isAccurateFix && movedDistance in 10f..5000f) {
                         if (wasStationaryBeforeMove) {
@@ -505,8 +509,13 @@ class LocationTrackingService : Service(), SensorEventListener {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action != ACTION_SNOOZE_STOP_ALERT) return
                 val now = System.currentTimeMillis()
-                // Tangguhkan pemasa berhenti selama 30 minit & padam notifikasi peringatan
-                lastMovementTimeMs = now + 1_800_000L
+                val baseThresholdMs = secureStorage.getExtendedStopMinutes() * 60_000L
+                val currentStoppedMs = (now - lastMovementTimeMs).coerceAtLeast(0L)
+                val currentEffectiveMs = baseThresholdMs + stopAlertExtraDelayMs
+                val nextTargetMs = max(currentStoppedMs, currentEffectiveMs) + 1_800_000L
+
+                // Tangguhkan pemasa amaran berhenti sahaja (+30m) tanpa menghalang GPS masuk mod tidur
+                stopAlertExtraDelayMs = (nextTargetMs - baseThresholdMs).coerceAtLeast(1_800_000L)
                 sentStopWarningToDriver = false
                 sentExtendedStopToFamily = false
                 NotificationManagerCompat.from(this@LocationTrackingService)
@@ -531,11 +540,28 @@ class LocationTrackingService : Service(), SensorEventListener {
      * Mendengar isyarat Active Viewing pada dokumen keluarga.
      * Apabila ahli lain membuka tab Peta, GPS dinaikkan kepada 2.5s sehingga maksimum 10 minit,
      * dan automatik kembali ke profil jimat bateri sebaik tamat tempoh atau peta ditutup.
+     * Akan menyambung semula secara automatik apabila pengguna selesai log masuk / bertukar keluarga.
      */
     private fun setupActiveViewingListener() {
-        val familyId = secureStorage.getFamilyId() ?: return
-        val myUid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+        val familyId = secureStorage.getFamilyId()?.takeIf { it.isNotBlank() }
+        val myUid = FirebaseAuth.getInstance().currentUser?.uid?.takeIf { it.isNotBlank() }
+
+        if (familyId == null || myUid == null) {
+            familyWatchListener?.remove()
+            familyWatchListener = null
+            listeningFamilyId = null
+            listeningUid = null
+            activeViewingUntilMs = 0L
+            return
+        }
+
+        if (familyWatchListener != null && listeningFamilyId == familyId && listeningUid == myUid) {
+            return
+        }
+
         familyWatchListener?.remove()
+        listeningFamilyId = familyId
+        listeningUid = myUid
         familyWatchListener = FirebaseFirestore.getInstance()
             .collection("families")
             .document(familyId)
@@ -703,7 +729,7 @@ class LocationTrackingService : Service(), SensorEventListener {
 
     /**
      * Pemasa latar belakang bebas (setiap 60 saat) supaya log bateri app, pertukaran mod tidur,
-     * dan penghantaran semula laluan luar talian tetap berjalan walaupun telefon pegun.
+     * sambungan semula Active Viewing, dan penghantaran laluan luar talian tetap berjalan walaupun telefon pegun.
      */
     private fun startAppBatteryMonitorLoop() {
         monitorJob?.cancel()
@@ -713,6 +739,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                 val now = System.currentTimeMillis()
                 val battery = BatteryHelper.getBatteryStatus(this@LocationTrackingService)
                 withContext(Dispatchers.Main) {
+                    setupActiveViewingListener()
                     if (!isActivityRecognitionActive && hasActivityRecognitionPermission()) {
                         setupActivityRecognition()
                     }
@@ -1025,6 +1052,7 @@ class LocationTrackingService : Service(), SensorEventListener {
             currentTripPeakSpeedKmh = 0f
             sentStopWarningToDriver = false
             sentExtendedStopToFamily = false
+            stopAlertExtraDelayMs = 0L
             walkingDetectedStartMs = 0L
             NotificationManagerCompat.from(this).cancel(STOP_WARNING_NOTIF_ID)
             AppDiagnosticLogHelper.logServiceLifecycle(
@@ -1037,7 +1065,8 @@ class LocationTrackingService : Service(), SensorEventListener {
 
         val stationaryMs = now - lastMovementTimeMs
         val thresholdMinutes = secureStorage.getExtendedStopMinutes()
-        val thresholdMs = thresholdMinutes * 60_000L
+        val thresholdMs = (thresholdMinutes * 60_000L) + stopAlertExtraDelayMs
+        val effectiveThresholdMinutes = (thresholdMs / 60_000L).toInt()
         val driverPreWarnMs = (thresholdMs - 300_000L).coerceAtLeast(600_000L) // 5 minit sebelum had
 
         if (stationaryMs < driverPreWarnMs) return
@@ -1055,6 +1084,7 @@ class LocationTrackingService : Service(), SensorEventListener {
             currentTripPeakSpeedKmh = 0f
             sentStopWarningToDriver = false
             sentExtendedStopToFamily = false
+            stopAlertExtraDelayMs = 0L
             return
         }
 
@@ -1063,7 +1093,7 @@ class LocationTrackingService : Service(), SensorEventListener {
         if (!sentStopWarningToDriver && stationaryMs in driverPreWarnMs until thresholdMs) {
             sentStopWarningToDriver = true
             val minsStopped = (stationaryMs / 60_000L).toInt()
-            showDriverStopPreWarningNotification(minsStopped, thresholdMinutes)
+            showDriverStopPreWarningNotification(minsStopped, effectiveThresholdMinutes)
             return
         }
 
@@ -1074,15 +1104,16 @@ class LocationTrackingService : Service(), SensorEventListener {
         ) {
             sentExtendedStopToFamily = true
             lastExtendedStopAlertMs = now
+            val actualMinsStopped = (stationaryMs / 60_000L).toInt()
             val userName = FirebaseAuth.getInstance().currentUser?.displayName?.takeIf { it.isNotBlank() }
                 ?: secureStorage.getCachedUserName()
                 ?: "Ahli Keluarga"
             val coordsText = String.format(java.util.Locale.US, "%.4f, %.4f", loc.latitude, loc.longitude)
-            val msg = "Info Perjalanan: $userName berhenti selama $thresholdMinutes minit di luar zon selamat ($coordsText). Sila semak jika perlu."
+            val msg = "Info Perjalanan: $userName berhenti selama $actualMinsStopped minit di luar zon selamat ($coordsText). Sila semak jika perlu."
 
             AppDiagnosticLogHelper.logServiceLifecycle(
                 context = this,
-                eventTitle = "Amaran Berhenti Lama Dihantar ($thresholdMinutes minit)",
+                eventTitle = "Amaran Berhenti Lama Dihantar ($actualMinsStopped minit)",
                 extraDetail = "Koordinat: $coordsText | Jarak perjalanan sebelum berhenti: ${String.format(java.util.Locale.US, "%.1f km", currentTripDistanceMeters / 1000f)}"
             )
 
@@ -1138,6 +1169,7 @@ class LocationTrackingService : Service(), SensorEventListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, buildNotification())
+        setupActiveViewingListener()
         if (!isActivityRecognitionActive && hasActivityRecognitionPermission()) {
             setupActivityRecognition()
         }
@@ -1241,6 +1273,9 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
         stopSnoozeReceiver = null
         familyWatchListener?.remove()
+        familyWatchListener = null
+        listeningFamilyId = null
+        listeningUid = null
         monitorJob?.cancel()
         teardownActivityRecognition()
         AppDiagnosticLogHelper.flushGpsDriftSummary(this)
