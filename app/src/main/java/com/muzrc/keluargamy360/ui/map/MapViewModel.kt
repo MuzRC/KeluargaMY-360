@@ -1,5 +1,6 @@
 package com.muzrc.keluargamy360.ui.map
 
+import com.google.firebase.firestore.DocumentChange
 import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Context
@@ -194,7 +195,7 @@ class MapViewModel(
 
                                     val lat = parts[0].toDoubleOrNull() ?: return@async null
                                     val lng = parts[1].toDoubleOrNull() ?: return@async null
-                                    val speed = parts[2].toFloatOrNull() ?: 0f
+                                    val speed = parts[2].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(0f, 190f) ?: 0f
                                     val battery = parts[3].toIntOrNull() ?: 100
                                     val charging = parts[4].toBooleanStrictOrNull() ?: false
 
@@ -297,6 +298,7 @@ class MapViewModel(
                 _uiState.update { it.copy(activityLogs = logs) }
 
                 for (change in snapshot.documentChanges) {
+                    if (change.type != DocumentChange.Type.ADDED) continue
                     val doc = change.document
                     val timestamp = doc.getLong("timestamp") ?: 0L
                     if (timestamp <= sessionStartTime) continue
