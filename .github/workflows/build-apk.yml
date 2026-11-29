@@ -28,7 +28,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           TOTAL_COMMITS=$(git rev-list --count HEAD)
-          
+
           if [ "$TOTAL_COMMITS" -ge 100 ]; then
             MAJOR=$((TOTAL_COMMITS / 100))
             MINOR=$(((TOTAL_COMMITS / 10) % 10))
@@ -37,7 +37,7 @@ jobs:
           else
             APP_VERSION="1.0.${TOTAL_COMMITS}"
           fi
-          
+
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "VERSION_CODE=$TOTAL_COMMITS" >> "$GITHUB_ENV"
           export APP_VERSION
@@ -46,23 +46,46 @@ jobs:
           echo "Versi APK Dijana: v$APP_VERSION (Build Code: $TOTAL_COMMITS)"
 
           python3 - << 'EOF'
-          import json, os, subprocess, urllib.request
+          import json, os, re, subprocess, urllib.request
 
           app_ver = os.environ["APP_VERSION"]
           api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+
+          def fetch_filtered_logs(rev_range=None):
+              cmd = ["git", "log", "--no-merges", "--pretty=format:%an\t%s"]
+              if rev_range:
+                  cmd.insert(2, rev_range)
+              else:
+                  cmd.insert(2, "-15")
+              output = subprocess.check_output(cmd).decode("utf-8", errors="ignore").strip()
+              cleaned = []
+              for line in output.splitlines():
+                  parts = line.split("\t", 1)
+                  if len(parts) != 2:
+                      continue
+                  author = parts[0].strip().lower()
+                  subject = parts[1].strip()
+                  low_sub = subject.lower()
+
+                  # Abaikan commit automatik daripada bot & kemaskini version.json
+                  if "github-actions" in author or "[bot]" in author:
+                      continue
+                  if "version.json" in low_sub or "[skip ci]" in low_sub:
+                      continue
+                  if low_sub.startswith("chore: kemaskini version"):
+                      continue
+
+                  cleaned.append(f"- {subject}")
+              return "\n".join(cleaned).strip()
 
           try:
               last_tag = subprocess.check_output(
                   ["git", "describe", "--tags", "--abbrev=0"],
                   stderr=subprocess.DEVNULL
-              ).decode().strip()
-              raw_logs = subprocess.check_output(
-                  ["git", "log", f"{last_tag}..HEAD", "--pretty=format:- %s"]
-              ).decode().strip()
+              ).decode("utf-8", errors="ignore").strip()
+              raw_logs = fetch_filtered_logs(f"{last_tag}..HEAD")
           except Exception:
-              raw_logs = subprocess.check_output(
-                  ["git", "log", "-10", "--pretty=format:- %s"]
-              ).decode().strip()
+              raw_logs = fetch_filtered_logs(None)
 
           if not raw_logs:
               raw_logs = "- Penambahbaikan prestasi dan kestabilan aplikasi."
@@ -72,13 +95,14 @@ jobs:
               try:
                   url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
                   prompt = (
-                      "Tukarkan log commit teknikal berikut kepada nota kemas kini aplikasi (release notes) "
+                      f"Tukarkan log commit teknikal berikut kepada nota kemas kini aplikasi KeluargaMY360 versi v{app_ver} "
                       "dalam Bahasa Melayu yang ringkas, mesra pengguna biasa, dan mudah difahami.\n"
                       "Syarat:\n"
                       "- Guna bullet point (- ).\n"
                       "- Buang istilah teknikal pengaturcaraan, nama fail, atau hash commit.\n"
+                      "- JANGAN sebut nombor versi lama atau ayat 'Kemas kini aplikasi kepada versi ...'.\n"
                       "- Fokus kepada apa yang pengguna dapat atau masalah yang telah dibaiki.\n"
-                      "- Terus beri senarai bullet point tanpa ayat pengenalan atau penutup.\n\n"
+                      "- Terus beri senarai bullet point tanpa tajuk, tanpa tanda #, dan tanpa ayat pengenalan atau penutup.\n\n"
                       f"Log commit:\n{raw_logs}"
                   )
                   payload = json.dumps({
@@ -103,6 +127,15 @@ jobs:
           else:
               print("Amaran: GEMINI_API_KEY tiada, guna log asal sebagai sandaran.")
               ai_summary = raw_logs
+
+          # Bersihkan blok markdown atau tajuk '#' jika AI tersilap keluarkan
+          ai_summary = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", ai_summary.strip())
+          clean_lines = [
+              line.strip()
+              for line in ai_summary.splitlines()
+              if line.strip() and not line.strip().startswith("#")
+          ]
+          ai_summary = "\n".join(clean_lines) if clean_lines else raw_logs
 
           with open("clean_notes.txt", "w", encoding="utf-8") as f:
               f.write(ai_summary)
@@ -151,7 +184,7 @@ jobs:
       - name: 8. Zipalign & Sign APK
         run: |
           APK_DIR="app/build/outputs/apk/release"
-          
+
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
 
           BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
