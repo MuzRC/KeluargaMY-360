@@ -16,11 +16,6 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -63,6 +58,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -200,6 +196,7 @@ fun MapScreen(
     }
 
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
+    val isMapDisposed = remember { AtomicBoolean(false) }
     var mapStyleMode by remember { mutableIntStateOf(0) }
     var isFullscreenMap by remember { mutableStateOf(false) }
     var showSosDialog by remember { mutableStateOf(false) }
@@ -231,6 +228,8 @@ fun MapScreen(
     var isCameraFollowing by remember { mutableStateOf(true) }
 
     val latestMembers by rememberUpdatedState(uiState.members)
+    val latestSafePlaces by rememberUpdatedState(uiState.safePlaces)
+    val latestHistoryRoute by rememberUpdatedState(uiState.activeHistoryRoute)
     val latestSelectedUid by rememberUpdatedState(uiState.selectedMember?.uid)
     val latestIsFollowing by rememberUpdatedState(isCameraFollowing)
 
@@ -301,7 +300,7 @@ fun MapScreen(
         val map = mapLibreMap
         val targetMembers = latestMembers
 
-        if (map != null && targetMembers.isNotEmpty()) {
+        if (map != null && !isMapDisposed.get() && targetMembers.isNotEmpty()) {
             activePinAnimator?.cancel()
 
             val nowElapsed = SystemClock.elapsedRealtime()
@@ -406,6 +405,10 @@ fun MapScreen(
                     duration = maxDuration
                     interpolator = LinearInterpolator()
                     addUpdateListener { anim ->
+                        if (isMapDisposed.get()) {
+                            anim.cancel()
+                            return@addUpdateListener
+                        }
                         val tickNow = SystemClock.elapsedRealtime()
                         val isFinalFrame = anim.animatedFraction >= 0.995f
                         // Hadkan kemas kini GeoJSON kepada ~30 FPS (33ms) supaya benang latar MapLibre kekal ringan
@@ -466,17 +469,20 @@ fun MapScreen(
 
         onDispose {
             activePinAnimator?.cancel()
+            activePinAnimator = null
         }
     }
 
     LaunchedEffect(uiState.safePlaces, uiState.activeHistoryRoute, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
+        if (isMapDisposed.get()) return@LaunchedEffect
         MapMarkerHelper.updateSafePlaces(map, uiState.safePlaces)
         MapMarkerHelper.updateHistoryRoute(map, uiState.activeHistoryRoute)
     }
 
     LaunchedEffect(uiState.selectedMember?.uid, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
+        if (isMapDisposed.get()) return@LaunchedEffect
         val target = uiState.selectedMember ?: return@LaunchedEffect
         isCameraFollowing = true
         val currentPos = renderedCoords[target.uid] ?: (target.latitude to target.longitude)
@@ -918,6 +924,7 @@ fun MapScreen(
                 val mapView = remember {
                     MapView(context).apply {
                         getMapAsync { map ->
+                            if (isMapDisposed.get()) return@getMapAsync
                             map.addOnCameraMoveStartedListener { reason ->
                                 if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                                     isCameraFollowing = false
@@ -958,39 +965,82 @@ fun MapScreen(
                                 true
                             }
                             map.setStyle(buildMapStyle(mapStyleMode)) { style ->
+                                if (isMapDisposed.get()) return@setStyle
                                 applyStyleTheme(style, mapStyleMode)
                                 MapMarkerHelper.setupLayers(style)
                                 mapLibreMap = map
-                                MapMarkerHelper.updateMembers(map, uiState.members)
-                                MapMarkerHelper.updateSafePlaces(map, uiState.safePlaces)
-                                MapMarkerHelper.updateHistoryRoute(map, uiState.activeHistoryRoute)
+                                MapMarkerHelper.updateMembers(map, latestMembers)
+                                MapMarkerHelper.updateSafePlaces(map, latestSafePlaces)
+                                MapMarkerHelper.updateHistoryRoute(map, latestHistoryRoute)
                             }
                         }
                     }
                 }
 
+                // Urus kitaran hayat MapView dengan bersih (termasuk bila bertukar tab) untuk elak kebocoran memori OpenGL
                 DisposableEffect(lifecycleOwner, mapView) {
+                    var isStarted = false
+                    var isResumed = false
+
+                    fun destroyMapSafely() {
+                        if (!isMapDisposed.compareAndSet(false, true)) return
+                        activePinAnimator?.cancel()
+                        activePinAnimator = null
+                        if (isResumed) {
+                            viewModel.notifyActiveViewing(false)
+                            mapView.onPause()
+                            isResumed = false
+                        }
+                        if (isStarted) {
+                            mapView.onStop()
+                            isStarted = false
+                        }
+                        mapLibreMap = null
+                        mapView.onDestroy()
+                    }
+
                     val observer = LifecycleEventObserver { _, event ->
+                        if (isMapDisposed.get()) return@LifecycleEventObserver
                         when (event) {
-                            Lifecycle.Event.ON_START -> mapView.onStart()
+                            Lifecycle.Event.ON_START -> {
+                                if (!isStarted) {
+                                    mapView.onStart()
+                                    isStarted = true
+                                }
+                            }
                             Lifecycle.Event.ON_RESUME -> {
-                                mapView.onResume()
+                                if (!isStarted) {
+                                    mapView.onStart()
+                                    isStarted = true
+                                }
+                                if (!isResumed) {
+                                    mapView.onResume()
+                                    isResumed = true
+                                }
                                 hasBatteryExemption = PermissionHelper.isIgnoringBatteryOptimizations(context)
                                 viewModel.notifyActiveViewing(true)
                             }
                             Lifecycle.Event.ON_PAUSE -> {
                                 viewModel.notifyActiveViewing(false)
-                                mapView.onPause()
+                                if (isResumed) {
+                                    mapView.onPause()
+                                    isResumed = false
+                                }
                             }
-                            Lifecycle.Event.ON_STOP -> mapView.onStop()
-                            Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                            Lifecycle.Event.ON_STOP -> {
+                                if (isStarted) {
+                                    mapView.onStop()
+                                    isStarted = false
+                                }
+                            }
+                            Lifecycle.Event.ON_DESTROY -> destroyMapSafely()
                             else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
-                        viewModel.notifyActiveViewing(false)
                         lifecycleOwner.lifecycle.removeObserver(observer)
+                        destroyMapSafely()
                     }
                 }
 
@@ -1020,14 +1070,14 @@ fun MapScreen(
                             }
                             Toast.makeText(context, modeLabel, Toast.LENGTH_SHORT).show()
 
-                            mapLibreMap?.setStyle(buildMapStyle(mapStyleMode)) { style ->
+                            val activeMap = mapLibreMap ?: return@SmallFloatingActionButton
+                            activeMap.setStyle(buildMapStyle(mapStyleMode)) { style ->
+                                if (isMapDisposed.get()) return@setStyle
                                 applyStyleTheme(style, mapStyleMode)
                                 MapMarkerHelper.setupLayers(style)
-                                mapLibreMap?.let {
-                                    MapMarkerHelper.updateMembers(it, uiState.members)
-                                    MapMarkerHelper.updateSafePlaces(it, uiState.safePlaces)
-                                    MapMarkerHelper.updateHistoryRoute(it, uiState.activeHistoryRoute)
-                                }
+                                MapMarkerHelper.updateMembers(activeMap, latestMembers)
+                                MapMarkerHelper.updateSafePlaces(activeMap, latestSafePlaces)
+                                MapMarkerHelper.updateHistoryRoute(activeMap, latestHistoryRoute)
                             }
                         }
                     ) {
@@ -1170,14 +1220,9 @@ fun MapScreen(
                 }
             }
 
-            AnimatedVisibility(
-                visible = !isFullscreenMap,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-                modifier = Modifier.fillMaxWidth().weight(0.45f)
-            ) {
+            if (!isFullscreenMap) {
                 Surface(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxWidth().weight(0.45f),
                     shadowElevation = 8.dp,
                     shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
                 ) {
