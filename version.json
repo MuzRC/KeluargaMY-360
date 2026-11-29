@@ -1,6 +1,6 @@
 {
-  "latestVersion": "1.9.1",
-  "versionCode": 191,
-  "releaseNotes": "- Ketepatan penjejakan GPS dan pengesahan kelajuan telah dipertingkatkan untuk perjalanan yang lebih lancar.\n- Pembetulan ralat pada paparan kelajuan bagi memastikan bacaan sentiasa berada dalam julat yang betul.\n- Pelbagai peningkatan prestasi dan kestabilan aplikasi (Versi 1.8.7).",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v1.9.1/KeluargaMY360-v1.9.1-signed.apk"
+  "latestVersion": "2.0.4",
+  "versionCode": 204,
+  "releaseNotes": "- Kemas kini aplikasi kepada versi 1.9.1.\n- Penjejakan lokasi dan kawasan selamat kini lebih pantas, lancar, dan tepat.\n- Penambahbaikan pada amaran berhenti dan masa pemberitahuan kepada ahli keluarga.\n- Ciri pengurusan keluarga kini lebih stabil dengan penambahan fungsi pemilikan dan tindakan ahli.\n- Semakan kebenaran lokasi latar belakang yang lebih baik apabila telefon dihidupkan semula.\n- Peningkatan kestabilan aplikasi secara menyeluruh dan pembetulan ralat di latar belakang.",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.0.4/KeluargaMY360-v2.0.4-signed.apk"
 }
