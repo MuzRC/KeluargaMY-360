@@ -195,6 +195,7 @@ fun MainDashboardScreen(
         val isDownloading = apkDownloadState is ApkDownloadState.Downloading
         val readyState = apkDownloadState as? ApkDownloadState.ReadyToInstall
         val failedState = apkDownloadState as? ApkDownloadState.Failed
+        val notesScrollState = rememberScrollState()
 
         AlertDialog(
             onDismissRequest = {
@@ -224,10 +225,24 @@ fun MainDashboardScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    Text(
-                        text = update.releaseNotes.take(400),
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 190.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .verticalScroll(notesScrollState)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = update.releaseNotes,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
 
                     when (val dl = apkDownloadState) {
                         is ApkDownloadState.Downloading -> {
@@ -322,7 +337,9 @@ fun MainDashboardScreen(
             dismissButton = {
                 TextButton(
                     onClick = {
-                        ApkUpdateInstaller.resetState()
+                        if (!isDownloading) {
+                            ApkUpdateInstaller.resetState()
+                        }
                         availableUpdate = null
                     }
                 ) {
