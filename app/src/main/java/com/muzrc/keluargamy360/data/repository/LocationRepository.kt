@@ -32,7 +32,8 @@ class LocationRepository(
         val masterKey = secureStorage.getFamilyMasterKey() ?: return false
         val now = System.currentTimeMillis()
 
-        val rawPayload = "$latitude|$longitude|$speedKmh|$batteryLevel|$isCharging"
+        val safeSpeedKmh = if (speedKmh.isFinite()) speedKmh.coerceIn(0f, 190f) else 0f
+        val rawPayload = "$latitude|$longitude|$safeSpeedKmh|$batteryLevel|$isCharging"
         val encrypted = CryptoHelper.encrypt(rawPayload, masterKey)
 
         val locationDoc = UserLocation(
