@@ -18,6 +18,7 @@ import android.location.Location
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -105,9 +106,12 @@ class LocationTrackingService : Service(), SensorEventListener {
     private var sentLowBatteryAlert = false
     private var lastSpeedAlertTimeMs: Long = 0L
 
-    // Penapis Anti-Kelajuan Palsu (Anti-Phantom Speed)
+    // Penapis Anti-Kelajuan Palsu & Anti-Teleport GPS
     private var consecutiveValidMoves: Int = 0
+    private var consecutiveSpeedLimitHits: Int = 0
     private var previousMoveBearingDeg: Float? = null
+    private var pendingJumpLocation: Location? = null
+    private val recentSpeedsKmh = ArrayDeque<Float>()
     @Volatile private var isSystemConfirmedStill: Boolean = false
 
     // Pemantau Berhenti Lama Di Luar Zon Selamat (Extended Unscheduled Stop Alert)
@@ -151,10 +155,15 @@ class LocationTrackingService : Service(), SensorEventListener {
 
                 val prevLoc = lastUploadedLocation
                 val movedDistance = prevLoc?.distanceTo(loc) ?: Float.MAX_VALUE
-                val elapsedSec = ((now - lastUploadTimeMs) / 1000f).coerceAtLeast(1f)
+
+                // Guna cap masa perkakasan GPS sebenar (elak ralat apabila heartbeat baru dihantar)
+                val fixAgeMs = (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L
+                val isFreshFix = fixAgeMs in -5_000L..MAX_FIX_AGE_MS
+                val elapsedSec = computeFixElapsedSeconds(prevLoc, loc)
+                val isFixChronologicallyValid = prevLoc == null || (isFreshFix && elapsedSec >= MIN_ELAPSED_SEC_FOR_SPEED)
 
                 // 1. Tapis GPS Drift: isyarat mesti tepat (accuracy <= 35m) & jarak lebih besar daripada ralat GPS
-                val isAccurateFix = !loc.hasAccuracy() || loc.accuracy <= 35f
+                val isAccurateFix = !loc.hasAccuracy() || loc.accuracy <= MAX_GPS_ACCURACY_METERS
                 if (!isAccurateFix && loc.hasAccuracy()) {
                     AppDiagnosticLogHelper.recordDiscardedGpsDrift(loc.accuracy)
                 }
@@ -165,27 +174,73 @@ class LocationTrackingService : Service(), SensorEventListener {
                 }
 
                 // 1b. Sandaran pengesan Zon Peribadi & Zon Keluarga menggunakan koordinat GPS
-                if (isAccurateFix) {
+                if (isAccurateFix && isFreshFix) {
                     evaluatePrivateZonesByGps(loc, now)
                 }
 
-                // 2. Penapis 4-Lapisan Anti-Kelajuan Palsu (Anti-Phantom Speed):
-                // Lapisan A: Semak ralat kelajuan cip GPS (speedAccuracyMetersPerSecond)
-                val rawGpsSpeedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).coerceAtLeast(0f) else 0f
-                val isChipSpeedTrustworthy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
-                    val speedErrMps = loc.speedAccuracyMetersPerSecond
-                    speedErrMps <= 2.5f && loc.speed > (speedErrMps * 1.2f)
+                // 2. Penapis 5-Lapisan Anti-Kelajuan Palsu & Anti-Teleport:
+                // Lapisan A: Semak kelajuan & ketepatan cip GPS (speedAccuracyMetersPerSecond)
+                val rawGpsSpeedKmh = if (loc.hasSpeed() && loc.speed.isFinite()) {
+                    (loc.speed * 3.6f).coerceAtLeast(0f)
                 } else {
-                    rawGpsSpeedKmh >= 6f
+                    0f
                 }
+                val isChipSpeedTrustworthy = rawGpsSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH &&
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
+                        val speedErrMps = loc.speedAccuracyMetersPerSecond
+                        speedErrMps in 0f..2.5f && loc.speed > (speedErrMps * 1.2f)
+                    } else {
+                        rawGpsSpeedKmh >= 6f
+                    }
 
-                // Lapisan B: Kira kelajuan logik daripada jarak sebenar / masa (Physics Cross-Check)
-                val physicalSpeedKmh = if (prevLoc != null && isAccurateFix && movedDistance in driftThreshold..5000f) {
+                // Lapisan B: Kira kelajuan fizikal daripada jarak sebenar / selang masa GPS sebenar
+                val physicalSpeedKmh = if (
+                    prevLoc != null &&
+                    isAccurateFix &&
+                    isFixChronologicallyValid &&
+                    movedDistance >= driftThreshold
+                ) {
                     (movedDistance / elapsedSec) * 3.6f
                 } else {
                     0f
                 }
-                val isPhysicalSpeedPlausible = physicalSpeedKmh in 3.5f..190f
+
+                val isTeleportJump = prevLoc != null &&
+                    isAccurateFix &&
+                    isFixChronologicallyValid &&
+                    movedDistance >= driftThreshold &&
+                    physicalSpeedKmh > MAX_PLAUSIBLE_SPEED_KMH
+
+                // Pemulihan Anchor: jika 2 bacaan tepat berturut-turut sahkan lokasi baru (contoh keluar terowong / GPS baru kunci)
+                var didReanchorAfterJump = false
+                if (isTeleportJump) {
+                    val prevPending = pendingJumpLocation
+                    val pendingElapsedSec = computeFixElapsedSeconds(prevPending, loc)
+                    val pendingDist = prevPending?.distanceTo(loc) ?: Float.MAX_VALUE
+                    val pendingSpeedKmh = if (pendingElapsedSec >= MIN_ELAPSED_SEC_FOR_SPEED) {
+                        (pendingDist / pendingElapsedSec) * 3.6f
+                    } else {
+                        Float.MAX_VALUE
+                    }
+
+                    if (prevPending != null &&
+                        pendingElapsedSec >= 2.0f &&
+                        pendingDist <= 250f &&
+                        pendingSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH
+                    ) {
+                        didReanchorAfterJump = true
+                        pendingJumpLocation = null
+                    } else {
+                        pendingJumpLocation = loc
+                        if (loc.hasAccuracy()) {
+                            AppDiagnosticLogHelper.recordDiscardedGpsDrift(loc.accuracy)
+                        }
+                    }
+                } else if (isAccurateFix && isFreshFix) {
+                    pendingJumpLocation = null
+                }
+
+                val isPhysicalSpeedPlausible = physicalSpeedKmh in MIN_MOVING_SPEED_KMH..MAX_PLAUSIBLE_SPEED_KMH
 
                 // Lapisan C: Semak konsistensi arah (elak pantulan GPS ke depan & ke belakang di dalam bangunan)
                 val currentBearing = if (prevLoc != null && movedDistance >= driftThreshold) {
@@ -200,48 +255,83 @@ class LocationTrackingService : Service(), SensorEventListener {
                     false
                 }
 
-                val rawDisplacementValid = prevLoc != null && isAccurateFix && movedDistance >= driftThreshold && isPhysicalSpeedPlausible && !isBounceBack
+                val rawDisplacementValid = prevLoc != null &&
+                    isAccurateFix &&
+                    isFixChronologicallyValid &&
+                    movedDistance >= driftThreshold &&
+                    isPhysicalSpeedPlausible &&
+                    !isTeleportJump &&
+                    !isBounceBack
 
                 if (rawDisplacementValid) {
                     consecutiveValidMoves++
                     previousMoveBearingDeg = currentBearing
-                } else if (isAccurateFix && prevLoc != null && movedDistance < driftThreshold) {
+                } else if (prevLoc != null && (isTeleportJump || isBounceBack || (isAccurateFix && movedDistance < driftThreshold))) {
                     consecutiveValidMoves = 0
+                    if (isTeleportJump || (isAccurateFix && movedDistance < driftThreshold)) {
+                        recentSpeedsKmh.clear()
+                        consecutiveSpeedLimitHits = 0
+                    }
                 }
 
-                // Lapisan D: Pengesahan silang Activity Recognition (jika STILL, perlu jarak >= 40m & 2 bacaan berturut-turut)
+                // Lapisan D: Pengesahan silang Activity Recognition & WAJIB lulus rawDisplacementValid
                 val isConfirmedMoving = when {
                     prevLoc == null -> true
-                    !isAccurateFix -> false
+                    !rawDisplacementValid -> false
                     isSystemConfirmedStill && movedDistance < 40f -> false
                     consecutiveValidMoves >= 2 -> true
-                    rawDisplacementValid && isChipSpeedTrustworthy && rawGpsSpeedKmh >= 12f -> true
+                    isChipSpeedTrustworthy && rawGpsSpeedKmh in 12f..MAX_PLAUSIBLE_SPEED_KMH -> true
                     else -> false
                 }
 
-                val speedKmh = if (!isConfirmedMoving || prevLoc == null) {
+                // Lapisan E: Kiraan kelajuan selamat + had pecutan + penapis median 3-bacaan
+                val speedKmh = if (!isConfirmedMoving || prevLoc == null || didReanchorAfterJump) {
                     0f
                 } else {
-                    when {
-                        // Jika kelajuan cip GPS logik & selaras dengan jarak fizikal (tidak melampau > 2x)
+                    val candidateSpeed = when {
+                        // Jika kelajuan cip GPS sah & selaras dengan jarak fizikal
                         isChipSpeedTrustworthy && rawGpsSpeedKmh >= 4f && physicalSpeedKmh >= 3f -> {
-                            minOf(rawGpsSpeedKmh, physicalSpeedKmh * 1.8f).coerceAtMost(190f)
+                            minOf(rawGpsSpeedKmh, physicalSpeedKmh * 1.5f)
                         }
-                        physicalSpeedKmh >= 4f -> physicalSpeedKmh
+                        isPhysicalSpeedPlausible && physicalSpeedKmh >= 4f -> {
+                            physicalSpeedKmh
+                        }
                         else -> 0f
+                    }.coerceIn(0f, MAX_PLAUSIBLE_SPEED_KMH)
+
+                    // Hadkan lonjakan pecutan mustahil jika tidak disokong kelajuan cip GPS yang selaras
+                    val chipAndPhysicsAgree = isChipSpeedTrustworthy &&
+                        rawGpsSpeedKmh >= 4f &&
+                        abs(rawGpsSpeedKmh - physicalSpeedKmh) <= max(20f, physicalSpeedKmh * 0.35f)
+
+                    val maxPlausibleDelta = (elapsedSec * MAX_ACCEL_KMH_PER_SEC).coerceAtLeast(35f)
+                    val accelGuardedSpeed = if (
+                        !chipAndPhysicsAgree &&
+                        lastSpeedKmh > 0f &&
+                        (candidateSpeed - lastSpeedKmh) > maxPlausibleDelta
+                    ) {
+                        (lastSpeedKmh + maxPlausibleDelta).coerceAtMost(MAX_PLAUSIBLE_SPEED_KMH)
+                    } else {
+                        candidateSpeed
+                    }
+
+                    if (accelGuardedSpeed >= 4f) {
+                        computeMedianSpeed(accelGuardedSpeed).coerceIn(0f, MAX_PLAUSIBLE_SPEED_KMH)
+                    } else {
+                        0f
                     }
                 }
                 lastSpeedKmh = speedKmh
 
                 val wasStationaryBeforeMove = (now - lastMovementTimeMs) >= IDLE_THRESHOLD_MS
-                if (isConfirmedMoving) {
+                if (isConfirmedMoving && prevLoc != null) {
                     lastMovementTimeMs = now
                     // Tetapkan semula bendera amaran berhenti lama apabila kenderaan bergerak semula (> 60m)
-                    if (prevLoc != null && movedDistance >= 60f) {
+                    if (movedDistance >= 60f) {
                         sentStopWarningToDriver = false
                         sentExtendedStopToFamily = false
                     }
-                    if (prevLoc != null && isAccurateFix && movedDistance in 10f..5000f) {
+                    if (isAccurateFix && movedDistance in 10f..5000f) {
                         if (wasStationaryBeforeMove) {
                             currentTripDistanceMeters = movedDistance
                             currentTripPeakSpeedKmh = speedKmh
@@ -257,7 +347,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                             isNewTripStart = wasStationaryBeforeMove
                         )
                     }
-                } else {
+                } else if (prevLoc != null && !isTeleportJump) {
                     // Semak Amaran Berhenti Lama Di Luar Zon Selamat semasa pengguna berhenti
                     evaluateExtendedUnscheduledStop(loc, now)
                 }
@@ -281,11 +371,13 @@ class LocationTrackingService : Service(), SensorEventListener {
                     sentLowBatteryAlert = false
                 }
 
-                // 4. Amaran Had Laju
+                // 4. Amaran Had Laju (memerlukan 2 bacaan sah berturut-turut untuk elak amaran palsu)
                 val speedLimit = secureStorage.getSpeedLimitKmh()
-                if (secureStorage.isSpeedAlertEnabled() && speedKmh > speedLimit) {
-                    if (now - lastSpeedAlertTimeMs > 600_000L) {
+                if (secureStorage.isSpeedAlertEnabled() && isConfirmedMoving && prevLoc != null && speedKmh > speedLimit) {
+                    consecutiveSpeedLimitHits++
+                    if (consecutiveSpeedLimitHits >= 2 && now - lastSpeedAlertTimeMs > 600_000L) {
                         lastSpeedAlertTimeMs = now
+                        consecutiveSpeedLimitHits = 0
                         serviceScope.launch {
                             withTimeoutOrNull(4000L) {
                                 locationRepository.postFamilyAlert(
@@ -295,6 +387,8 @@ class LocationTrackingService : Service(), SensorEventListener {
                             }
                         }
                     }
+                } else if (isAccurateFix) {
+                    consecutiveSpeedLimitHits = 0
                 }
 
                 // 5. Kemas kini profil kuasa adaptif & log bateri app
@@ -307,17 +401,18 @@ class LocationTrackingService : Service(), SensorEventListener {
                     HEARTBEAT_NORMAL_MS
                 }
                 val elapsedSinceLastUpload = now - lastUploadTimeMs
+                val shouldUpdateAnchor = isConfirmedMoving || didReanchorAfterJump
                 val shouldUpload = prevLoc == null ||
-                        (isConfirmedMoving && prevLoc != null) ||
+                        shouldUpdateAnchor ||
                         elapsedSinceLastUpload >= heartbeatMs
 
                 if (!shouldUpload) return
                 if (!uploadMutex.tryLock()) return
 
-                val uploadLat = if (isConfirmedMoving) loc.latitude else (prevLoc?.latitude ?: loc.latitude)
-                val uploadLng = if (isConfirmedMoving) loc.longitude else (prevLoc?.longitude ?: loc.longitude)
+                val uploadLat = if (shouldUpdateAnchor) loc.latitude else (prevLoc?.latitude ?: loc.latitude)
+                val uploadLng = if (shouldUpdateAnchor) loc.longitude else (prevLoc?.longitude ?: loc.longitude)
 
-                if (isConfirmedMoving) {
+                if (shouldUpdateAnchor) {
                     lastUploadedLocation = loc
                 }
                 lastUploadTimeMs = now
@@ -350,7 +445,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                             )
                         }
 
-                        if (isConfirmedMoving) {
+                        if (isConfirmedMoving && !isTeleportJump) {
                             val prevHist = lastHistoryLocation
                             val histStepMeters = when (currentProfile) {
                                 PowerProfile.MOVING_CHARGING -> 50f
@@ -380,6 +475,29 @@ class LocationTrackingService : Service(), SensorEventListener {
         setupStopSnoozeReceiver()
         setupActiveViewingListener()
         startAppBatteryMonitorLoop()
+    }
+
+    private fun computeFixElapsedSeconds(prevLoc: Location?, currLoc: Location): Float {
+        if (prevLoc == null) return 0f
+        val nanoDiff = currLoc.elapsedRealtimeNanos - prevLoc.elapsedRealtimeNanos
+        if (nanoDiff > 0L) {
+            return nanoDiff / 1_000_000_000f
+        }
+        val timeDiffMs = currLoc.time - prevLoc.time
+        return if (timeDiffMs > 0L) timeDiffMs / 1000f else 0f
+    }
+
+    private fun computeMedianSpeed(newSpeedKmh: Float): Float {
+        recentSpeedsKmh.addLast(newSpeedKmh)
+        while (recentSpeedsKmh.size > 3) {
+            recentSpeedsKmh.removeFirst()
+        }
+        val sorted = recentSpeedsKmh.sorted()
+        return when (sorted.size) {
+            1 -> sorted[0]
+            2 -> (sorted[0] + sorted[1]) / 2f
+            else -> sorted[1]
+        }
     }
 
     private fun setupStopSnoozeReceiver() {
@@ -484,6 +602,8 @@ class LocationTrackingService : Service(), SensorEventListener {
                             if (event.activityType == DetectedActivity.STILL) {
                                 isSystemConfirmedStill = true
                                 consecutiveValidMoves = 0
+                                consecutiveSpeedLimitHits = 0
+                                recentSpeedsKmh.clear()
                                 walkingDetectedStartMs = 0L
                             } else if (event.activityType in WAKEUP_ACTIVITIES) {
                                 isSystemConfirmedStill = false
@@ -1158,6 +1278,12 @@ class LocationTrackingService : Service(), SensorEventListener {
         private const val ACTIVE_VIEWING_MAX_MS = 600_000L          // Had maksimum Active Viewing: 10 minit
         private const val APP_BATTERY_LOG_INTERVAL_MS = 1_800_000L  // Rekod statistik tenaga app setiap 30 minit
         private const val MIN_DISPLACEMENT_METERS = 25f             // Abaikan getaran GPS bawah 25 meter
+        private const val MAX_GPS_ACCURACY_METERS = 35f             // Tapis bacaan GPS kurang tepat (> 35m)
+        private const val MAX_FIX_AGE_MS = 30_000L                  // Abaikan bacaan GPS lama/basi (> 30s)
+        private const val MIN_ELAPSED_SEC_FOR_SPEED = 1.0f          // Elak bahagi masa terlalu kecil (< 1s)
+        private const val MIN_MOVING_SPEED_KMH = 3.5f               // Ambang minimum kelajuan bergerak
+        private const val MAX_PLAUSIBLE_SPEED_KMH = 190f            // Had maksimum kelajuan munasabah kenderaan
+        private const val MAX_ACCEL_KMH_PER_SEC = 25f               // Had pecutan maksimum munasabah (km/j per saat)
 
         private val WAKEUP_ACTIVITIES = listOf(
             DetectedActivity.IN_VEHICLE,
