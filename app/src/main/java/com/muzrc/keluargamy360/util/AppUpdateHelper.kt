@@ -66,9 +66,7 @@ object AppUpdateHelper {
             }
 
             val htmlUrl = json.optString("html_url", "https://github.com/MuzRC/KeluargaMY-360/releases/latest")
-            val bodyNotes = json.optString("body", "").ifBlank {
-                "Penambahbaikan prestasi, kestabilan GPS, dan keselamatan keluarga."
-            }
+            val bodyNotes = formatReleaseNotes(json.optString("body", ""))
 
             // Kumpul semua aset .apk dan pilih HANYA 1 fail APK rasmi yang paling baharu
             val apkCandidates = mutableListOf<ApkAsset>()
@@ -103,6 +101,55 @@ object AppUpdateHelper {
         } finally {
             connection?.disconnect()
         }
+    }
+
+    /**
+     * Membersihkan format Markdown mentah (###, **, `, -) daripada nota keluaran GitHub
+     * supaya dipaparkan kemas di dalam dialog aplikasi.
+     */
+    private fun formatReleaseNotes(rawBody: String): String {
+        val fallback = "Penambahbaikan prestasi, kestabilan GPS, dan keselamatan keluarga."
+        if (rawBody.isBlank()) return fallback
+
+        val normalized = rawBody
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .trim()
+
+        val cleanedLines = mutableListOf<String>()
+        var previousBlank = false
+
+        for (rawLine in normalized.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("```")) continue
+
+            if (trimmed.isEmpty()) {
+                if (!previousBlank && cleanedLines.isNotEmpty()) {
+                    cleanedLines.add("")
+                    previousBlank = true
+                }
+                continue
+            }
+
+            val cleaned = trimmed
+                .replace(Regex("^#{1,6}\\s*"), "")
+                .replace(Regex("^[-*]\\s+"), "• ")
+                .replace("**", "")
+                .replace("__", "")
+                .replace("`", "")
+                .trim()
+
+            if (cleaned.isNotEmpty()) {
+                cleanedLines.add(cleaned)
+                previousBlank = false
+            }
+        }
+
+        while (cleanedLines.isNotEmpty() && cleanedLines.last().isEmpty()) {
+            cleanedLines.removeAt(cleanedLines.lastIndex)
+        }
+
+        return cleanedLines.joinToString("\n").ifBlank { fallback }
     }
 
     /**
