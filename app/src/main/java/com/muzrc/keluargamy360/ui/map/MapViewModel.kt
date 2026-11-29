@@ -1,6 +1,5 @@
 package com.muzrc.keluargamy360.ui.map
 
-import com.google.firebase.firestore.DocumentChange
 import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Context
@@ -15,6 +14,7 @@ import com.google.android.gms.location.Geofence
 import com.google.android.gms.location.GeofencingRequest
 import com.google.android.gms.location.LocationServices
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
@@ -195,7 +195,10 @@ class MapViewModel(
 
                                     val lat = parts[0].toDoubleOrNull() ?: return@async null
                                     val lng = parts[1].toDoubleOrNull() ?: return@async null
-                                    val speed = parts[2].toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(0f, 190f) ?: 0f
+                                    val speed = parts[2].toFloatOrNull()
+                                        ?.takeIf { it.isFinite() }
+                                        ?.coerceIn(0f, 190f)
+                                        ?: 0f
                                     val battery = parts[3].toIntOrNull() ?: 100
                                     val charging = parts[4].toBooleanStrictOrNull() ?: false
 
@@ -732,25 +735,31 @@ class MapViewModel(
         }
         val pendingIntent = PendingIntent.getBroadcast(appContext, 3602, intent, flags)
 
-        client.removeGeofences(pendingIntent)
-        if (places.isEmpty()) return
+        val validPlaces = places
+            .filter { it.name.isNotBlank() && it.radiusMeters >= 30f }
+            .distinctBy { it.name }
+            .take(95)
 
-        val geofences = places.map { place ->
-            Geofence.Builder()
-                .setRequestId(place.name)
-                .setCircularRegion(place.latitude, place.longitude, place.radiusMeters)
-                .setExpirationDuration(Geofence.NEVER_EXPIRE)
-                .setNotificationResponsiveness(15_000)
-                .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
+        client.removeGeofences(pendingIntent).addOnCompleteListener {
+            if (validPlaces.isEmpty()) return@addOnCompleteListener
+
+            val geofences = validPlaces.map { place ->
+                Geofence.Builder()
+                    .setRequestId(place.name)
+                    .setCircularRegion(place.latitude, place.longitude, place.radiusMeters)
+                    .setExpirationDuration(Geofence.NEVER_EXPIRE)
+                    .setNotificationResponsiveness(15_000)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
+                    .build()
+            }
+
+            val request = GeofencingRequest.Builder()
+                .setInitialTrigger(0)
+                .addGeofences(geofences)
                 .build()
+
+            client.addGeofences(request, pendingIntent)
         }
-
-        val request = GeofencingRequest.Builder()
-            .setInitialTrigger(0)
-            .addGeofences(geofences)
-            .build()
-
-        client.addGeofences(request, pendingIntent)
     }
 
     /**
