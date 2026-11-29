@@ -6,6 +6,9 @@ on:
 permissions:
   contents: write
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-release:
     name: Build, Version & Publish Release
@@ -18,32 +21,100 @@ jobs:
         with:
           fetch-depth: 0
 
-      # 2. Kira Versi (cth: 12 -> 1.0.12, 105 -> 1.0.5) & Jana Release Notes
-      - name: 2. Kira Versi & Sediakan Release Notes
+      # 2. Kira Versi & Jana Release Notes Mesra Pengguna (Gemini 3.5 Flash Lite)
+      - name: 2. Kira Versi & Jana Release Notes Mesra Pengguna (Gemini 3.5 Flash Lite)
         id: versioning
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           TOTAL_COMMITS=$(git rev-list --count HEAD)
           
           if [ "$TOTAL_COMMITS" -ge 100 ]; then
-            APP_VERSION=$(echo "$TOTAL_COMMITS" | sed 's/\(.\)\(.\)\(.*\)/\1.\2.\3/')
+            MAJOR=$((TOTAL_COMMITS / 100))
+            MINOR=$(((TOTAL_COMMITS / 10) % 10))
+            PATCH=$((TOTAL_COMMITS % 10))
+            APP_VERSION="${MAJOR}.${MINOR}.${PATCH}"
           else
             APP_VERSION="1.0.${TOTAL_COMMITS}"
           fi
           
-          echo "APP_VERSION=$APP_VERSION" >> $GITHUB_ENV
-          echo "VERSION_CODE=$TOTAL_COMMITS" >> $GITHUB_ENV
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$TOTAL_COMMITS" >> "$GITHUB_ENV"
+          export APP_VERSION
+          export VERSION_CODE
+
           echo "Versi APK Dijana: v$APP_VERSION (Build Code: $TOTAL_COMMITS)"
 
-          echo "### KeluargaMY360 v${APP_VERSION}" > release_notes.md
-          echo "Binaan automatik untuk commit build #${TOTAL_COMMITS}." >> release_notes.md
-          echo "" >> release_notes.md
-          echo "#### Perubahan Terkini:" >> release_notes.md
-          git log -10 --pretty=format:"* %s (%h)" >> release_notes.md
-          echo "" >> release_notes.md
+          python3 - << 'EOF'
+          import json, os, subprocess, urllib.request
+
+          app_ver = os.environ["APP_VERSION"]
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+
+          try:
+              last_tag = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0"],
+                  stderr=subprocess.DEVNULL
+              ).decode().strip()
+              raw_logs = subprocess.check_output(
+                  ["git", "log", f"{last_tag}..HEAD", "--pretty=format:- %s"]
+              ).decode().strip()
+          except Exception:
+              raw_logs = subprocess.check_output(
+                  ["git", "log", "-10", "--pretty=format:- %s"]
+              ).decode().strip()
+
+          if not raw_logs:
+              raw_logs = "- Penambahbaikan prestasi dan kestabilan aplikasi."
+
+          ai_summary = ""
+          if api_key:
+              try:
+                  url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
+                  prompt = (
+                      "Tukarkan log commit teknikal berikut kepada nota kemas kini aplikasi (release notes) "
+                      "dalam Bahasa Melayu yang ringkas, mesra pengguna biasa, dan mudah difahami.\n"
+                      "Syarat:\n"
+                      "- Guna bullet point (- ).\n"
+                      "- Buang istilah teknikal pengaturcaraan, nama fail, atau hash commit.\n"
+                      "- Fokus kepada apa yang pengguna dapat atau masalah yang telah dibaiki.\n"
+                      "- Terus beri senarai bullet point tanpa ayat pengenalan atau penutup.\n\n"
+                      f"Log commit:\n{raw_logs}"
+                  )
+                  payload = json.dumps({
+                      "contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {
+                          "temperature": 0.4
+                      }
+                  }).encode("utf-8")
+
+                  req = urllib.request.Request(
+                      url,
+                      data=payload,
+                      headers={"Content-Type": "application/json"}
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                      ai_summary = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                  print("Berjaya menjana release notes menggunakan Gemini 3.5 Flash Lite!")
+              except Exception as e:
+                  print(f"Amaran Gemini API gagal ({e}), guna log asal sebagai sandaran.")
+                  ai_summary = raw_logs
+          else:
+              print("Amaran: GEMINI_API_KEY tiada, guna log asal sebagai sandaran.")
+              ai_summary = raw_logs
+
+          with open("clean_notes.txt", "w", encoding="utf-8") as f:
+              f.write(ai_summary)
+
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(f"### Apa Yang Baharu dalam KeluargaMY360 v{app_ver}\n\n")
+              f.write(f"{ai_summary}\n")
+          EOF
 
       # 3. Setup Java JDK 21
       - name: 3. Setup Java JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
           java-version: '21'
@@ -101,7 +172,7 @@ jobs:
 
           $BUILD_TOOLS/apksigner verify --verbose "$APK_DIR/$FINAL_APK_NAME"
 
-          echo "SIGNED_APK_PATH=$APK_DIR/$FINAL_APK_NAME" >> $GITHUB_ENV
+          echo "SIGNED_APK_PATH=$APK_DIR/$FINAL_APK_NAME" >> "$GITHUB_ENV"
           rm -f release.keystore "$APK_DIR/aligned.apk" app/google-services.json
 
       # 9. Muat Naik ke GitHub Releases
@@ -112,28 +183,36 @@ jobs:
           name: "KeluargaMY360 Release v${{ env.APP_VERSION }}"
           body_path: release_notes.md
           files: ${{ env.SIGNED_APK_PATH }}
+          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # 10. Kemaskini & Push version.json Secara Automatik ke Repo
       - name: 10. Kemaskini version.json di GitHub
         run: |
-          python3 -c '
-          import json, os, subprocess
-          latest_msg = subprocess.check_output(["git", "log", "-1", "--pretty=%s"]).decode().strip()
+          python3 - << 'EOF'
+          import json, os
+
           app_ver = os.environ["APP_VERSION"]
           ver_code = int(os.environ["VERSION_CODE"])
           repo = os.environ["GITHUB_REPOSITORY"]
+
+          if os.path.exists("clean_notes.txt"):
+              with open("clean_notes.txt", "r", encoding="utf-8") as f:
+                  clean_notes = f.read().strip()
+          else:
+              clean_notes = f"Kemaskini baharu KeluargaMY360 v{app_ver}"
+
           payload = {
               "latestVersion": app_ver,
               "versionCode": ver_code,
-              "releaseNotes": latest_msg or f"Kemaskini baharu KeluargaMY360 v{app_ver}",
+              "releaseNotes": clean_notes,
               "downloadUrl": f"https://github.com/{repo}/releases/download/v{app_ver}/KeluargaMY360-v{app_ver}-signed.apk"
           }
-          with open("version.json", "w") as f:
-              json.dump(payload, f, indent=2)
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2, ensure_ascii=False)
               f.write("\n")
-          '
+          EOF
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
