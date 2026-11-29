@@ -12,6 +12,12 @@ service cloud.firestore {
         request.auth.uid in get(/databases/$(database)/documents/families/$(familyId)).data.memberIds;
     }
 
+    function isFamilyOwner(familyId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/families/$(familyId)) &&
+        get(/databases/$(database)/documents/families/$(familyId)).data.ownerId == request.auth.uid;
+    }
+
     function isJoiningSelf() {
       return isSignedIn() &&
         !(request.auth.uid in resource.data.memberIds) &&
@@ -19,6 +25,27 @@ service cloud.firestore {
         request.resource.data.memberIds.hasAll(resource.data.memberIds) &&
         request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1 &&
         request.auth.uid in request.resource.data.memberIds;
+    }
+
+    function isMemberLeavingSelf() {
+      return isSignedIn() &&
+        request.auth.uid in resource.data.memberIds &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds']) &&
+        resource.data.memberIds.hasAll(request.resource.data.memberIds) &&
+        request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1 &&
+        !(request.auth.uid in request.resource.data.memberIds);
+    }
+
+    function isMemberUpdatingActiveViewing() {
+      return isSignedIn() &&
+        request.auth.uid in resource.data.memberIds &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeViewingUntil', 'activeViewerUid']);
+    }
+
+    function isOwnerUpdatingFamily() {
+      return isSignedIn() &&
+        resource.data.ownerId == request.auth.uid &&
+        request.resource.data.ownerId == resource.data.ownerId;
     }
 
     match /users/{userId} {
@@ -31,15 +58,17 @@ service cloud.firestore {
       allow create: if isSignedIn() &&
         request.resource.data.ownerId == request.auth.uid &&
         request.auth.uid in request.resource.data.memberIds;
-      allow update: if (isSignedIn() &&
-          request.auth.uid in resource.data.memberIds &&
-          request.resource.data.ownerId == resource.data.ownerId) ||
+      allow update: if isOwnerUpdatingFamily() ||
+        isMemberUpdatingActiveViewing() ||
+        isMemberLeavingSelf() ||
         isJoiningSelf();
       allow delete: if isSignedIn() && resource.data.ownerId == request.auth.uid;
 
       match /locations/{userId} {
         allow read: if isFamilyMember(familyId);
-        allow write: if isFamilyMember(familyId) && request.auth.uid == userId;
+        allow create, update: if isFamilyMember(familyId) && request.auth.uid == userId;
+        allow delete: if isFamilyMember(familyId) &&
+          (request.auth.uid == userId || isFamilyOwner(familyId));
       }
 
       match /history/{docId} {
