@@ -92,7 +92,7 @@ class FamilyRepository(
                 .await()
 
             secureStorage.saveFamilySession(group.familyId, masterKey)
-            Result.success(group.copy(memberIds = group.memberIds + uid))
+            Result.success(group.copy(memberIds = (group.memberIds + uid).distinct()))
         } catch (e: Exception) {
             Result.failure(Exception("Gagal menyertai keluarga: ${e.localizedMessage}"))
         }
@@ -143,17 +143,29 @@ class FamilyRepository(
     }
 
     suspend fun removeMemberFromFamily(familyId: String, targetUid: String): Result<Unit> {
+        val currentUid = auth.currentUser?.uid
+            ?: return Result.failure(Exception("Tidak log masuk"))
+
         return try {
+            // 1. Padam lokasi ahli DAHULU semasa masih sah dalam memberIds (elak PERMISSION_DENIED)
+            runCatching {
+                db.collection("families").document(familyId)
+                    .collection("locations").document(targetUid)
+                    .delete()
+                    .await()
+            }
+
+            // 2. Keluarkan targetUid daripada senarai ahli keluarga
             db.collection("families").document(familyId)
                 .update("memberIds", FieldValue.arrayRemove(targetUid))
                 .await()
-            db.collection("families").document(familyId)
-                .collection("locations").document(targetUid)
-                .delete()
-                .await()
-            db.collection("users").document(targetUid)
-                .update("familyId", "")
-                .await()
+
+            // 3. Hanya kemaskini dokumen users/{uid} jika membuang diri sendiri (leaveFamily)
+            if (targetUid == currentUid) {
+                db.collection("users").document(targetUid)
+                    .update("familyId", "")
+                    .await()
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
