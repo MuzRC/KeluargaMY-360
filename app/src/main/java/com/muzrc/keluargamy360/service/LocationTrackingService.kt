@@ -1169,8 +1169,24 @@ class LocationTrackingService : Service(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification())
+   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgType)
+        } catch (e: Exception) {
+            AppDiagnosticLogHelper.logServiceLifecycle(
+                context = this,
+                eventTitle = "Servis Gagal Dimulakan (Sekatan Sistem/Izin)",
+                extraDetail = "Ralat: ${e.message ?: e.javaClass.simpleName}"
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         setupActiveViewingListener()
         if (!isActivityRecognitionActive && hasActivityRecognitionPermission()) {
             setupActivityRecognition()
