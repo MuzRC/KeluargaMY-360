@@ -1,6 +1,6 @@
 {
-  "latestVersion": "1.8.7",
-  "versionCode": 187,
-  "releaseNotes": "Add files via upload",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v1.8.7/KeluargaMY360-v1.8.7-signed.apk"
+  "latestVersion": "1.9.1",
+  "versionCode": 191,
+  "releaseNotes": "- Ketepatan penjejakan GPS dan pengesahan kelajuan telah dipertingkatkan untuk perjalanan yang lebih lancar.\n- Pembetulan ralat pada paparan kelajuan bagi memastikan bacaan sentiasa berada dalam julat yang betul.\n- Pelbagai peningkatan prestasi dan kestabilan aplikasi (Versi 1.8.7).",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v1.9.1/KeluargaMY360-v1.9.1-signed.apk"
 }
