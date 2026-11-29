@@ -1,6 +1,6 @@
 {
-  "latestVersion": "2.0.8",
-  "versionCode": 208,
-  "releaseNotes": "- Kotak dialog kemas kini kini lebih mudah dibaca dan boleh ditatal untuk melihat maklumat penuh.\n- Paparan maklumat kemas kini kini lebih kemas dan teratur.",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.0.8/KeluargaMY360-v2.0.8-signed.apk"
+  "latestVersion": "2.1.5",
+  "versionCode": 215,
+  "releaseNotes": "- Peta lokasi kini berfungsi dengan lebih lancar dan pantas.\n- Maklumat penting disimpan dengan lebih selamat dan boleh diakses walaupun sambungan internet perlahan.\n- Prestasi aplikasi dipertingkatkan untuk mengurangkan masalah tergendala atau penutupan sendiri.\n- Saiz aplikasi disusutkan supaya lebih ringan dan menjimatkan memori telefon anda.",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.1.5/KeluargaMY360-v2.1.5-signed.apk"
 }
