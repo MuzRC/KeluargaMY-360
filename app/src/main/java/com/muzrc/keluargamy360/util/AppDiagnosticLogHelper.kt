@@ -198,7 +198,8 @@ object AppDiagnosticLogHelper {
         elapsedSeconds: Float,
         isNewTripStart: Boolean
     ) {
-        if (distanceMeters <= 0f || distanceMeters > 5000f) return
+        if (!distanceMeters.isFinite() || distanceMeters <= 0f || distanceMeters > 5000f) return
+        val safeSpeedKmh = if (speedKmh.isFinite()) speedKmh.coerceIn(0f, 190f) else 0f
         synchronized(lock) {
             try {
                 val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -209,6 +210,7 @@ object AppDiagnosticLogHelper {
                 if (storedDay != todayKey) {
                     val prevDistKm = prefs.getFloat("trip_dist_m", 0f) / 1000f
                     val prevMaxSpd = prefs.getFloat("trip_max_spd", 0f)
+                        .takeIf { it.isFinite() && it <= 190f } ?: 0f
                     val prevSec = prefs.getLong("trip_moving_sec", 0L)
                     val prevTrips = prefs.getInt("trip_count", 0)
                     if (prevDistKm > 0.05f) {
@@ -223,8 +225,10 @@ object AppDiagnosticLogHelper {
                         .apply()
                 }
 
+                val existingMaxSpd = prefs.getFloat("trip_max_spd", 0f)
+                    .takeIf { it.isFinite() && it <= 190f } ?: 0f
                 val curDistM = prefs.getFloat("trip_dist_m", 0f) + distanceMeters
-                val curMaxSpd = max(prefs.getFloat("trip_max_spd", 0f), speedKmh)
+                val curMaxSpd = max(existingMaxSpd, safeSpeedKmh)
                 val curSec = prefs.getLong("trip_moving_sec", 0L) + elapsedSeconds.toLong().coerceIn(1L, 120L)
                 val curTrips = prefs.getInt("trip_count", 0) + if (isNewTripStart) 1 else 0
 
@@ -248,10 +252,12 @@ object AppDiagnosticLogHelper {
             return if (storedDay != todayKey) {
                 DailyTripSummary(todayKey, 0f, 0f, 0L, 0)
             } else {
+                val safeMaxSpd = prefs.getFloat("trip_max_spd", 0f)
+                    .takeIf { it.isFinite() && it <= 190f } ?: 0f
                 DailyTripSummary(
                     dateKey = todayKey,
                     distanceKm = prefs.getFloat("trip_dist_m", 0f) / 1000f,
-                    maxSpeedKmh = prefs.getFloat("trip_max_spd", 0f),
+                    maxSpeedKmh = safeMaxSpd,
                     movingSeconds = prefs.getLong("trip_moving_sec", 0L),
                     tripCount = prefs.getInt("trip_count", 0)
                 )
