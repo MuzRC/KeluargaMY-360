@@ -1,6 +1,6 @@
 {
-  "latestVersion": "2.1.5",
-  "versionCode": 215,
-  "releaseNotes": "- Peta lokasi kini berfungsi dengan lebih lancar dan pantas.\n- Maklumat penting disimpan dengan lebih selamat dan boleh diakses walaupun sambungan internet perlahan.\n- Prestasi aplikasi dipertingkatkan untuk mengurangkan masalah tergendala atau penutupan sendiri.\n- Saiz aplikasi disusutkan supaya lebih ringan dan menjimatkan memori telefon anda.",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.1.5/KeluargaMY360-v2.1.5-signed.apk"
+  "latestVersion": "2.2.0",
+  "versionCode": 220,
+  "releaseNotes": "- Prestasi aplikasi kini lebih lancar dan pantas.\n- Masalah penggunaan bateri yang tinggi telah diatasi.\n- Peningkatan kestabilan sistem untuk pengalaman penggunaan yang lebih baik.",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.2.0/KeluargaMY360-v2.2.0-signed.apk"
 }
