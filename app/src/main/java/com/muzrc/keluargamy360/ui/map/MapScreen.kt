@@ -2,9 +2,6 @@ package com.muzrc.keluargamy360.ui.map
 
 import android.Manifest
 import android.animation.ValueAnimator
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
@@ -23,7 +20,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -145,10 +141,6 @@ private data class MemberAnimPlan(
     val totalDurationMs: Long
 )
 
-/**
- * Mengira titik unjuran ke hadapan (Dead Reckoning) berdasarkan arah perjalanan (bearing)
- * dan kelajuan semasa, dihadkan maksimum 25 meter supaya ikon tidak terlajak jauh di selekoh tajam.
- */
 private fun projectDeadReckoning(
     fromLat: Double,
     fromLng: Double,
@@ -166,8 +158,8 @@ private fun projectDeadReckoning(
     val y = dLatRad
     if (x == 0.0 && y == 0.0) return toLat to toLng
 
-    val bearingRad = atan2(x, y) // 0 = Utara, PI/2 = Timur
-    val speedMps = (speedKmh / 3.6f) * 0.75f // 75% kelajuan sebenar untuk luncuran lembut
+    val bearingRad = atan2(x, y)
+    val speedMps = (speedKmh / 3.6f) * 0.75f
     val lookaheadMeters = (speedMps * projectionSeconds).coerceIn(0f, 25f)
     if (lookaheadMeters < 1.5f) return toLat to toLng
 
@@ -183,7 +175,7 @@ private fun projectDeadReckoning(
 fun MapScreen(
     viewModel: MapViewModel,
     onNavigateToPlaces: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
@@ -200,14 +192,12 @@ fun MapScreen(
     var mapStyleMode by remember { mutableIntStateOf(0) }
     var isFullscreenMap by remember { mutableStateOf(false) }
     var showSosDialog by remember { mutableStateOf(false) }
-    var showInviteDialog by remember { mutableStateOf(false) }
     var mapActionMember by remember { mutableStateOf<DecryptedMemberLocation?>(null) }
     var nicknameTargetMember by remember { mutableStateOf<DecryptedMemberLocation?>(null) }
     var nicknameInput by remember { mutableStateOf("") }
     var longPressZoneCoords by remember { mutableStateOf<LatLng?>(null) }
     var longPressZoneName by remember { mutableStateOf("") }
     var longPressZoneRadius by remember { mutableFloatStateOf(150f) }
-    var longPressZonePrivate by remember { mutableStateOf(false) }
     var hideBatteryBanner by remember {
         mutableStateOf(secureStorage.isAutoStartConfigured())
     }
@@ -215,12 +205,10 @@ fun MapScreen(
         mutableStateOf(PermissionHelper.isIgnoringBatteryOptimizations(context))
     }
 
-    // Tekan butang Back telefon untuk keluar daripada mod peta skrin penuh
     BackHandler(enabled = isFullscreenMap) {
         isFullscreenMap = false
     }
 
-    // Keadaan interpolasi masa nyata bagi setiap ahli
     val renderedCoords = remember { mutableMapOf<String, Pair<Double, Double>>() }
     val lastTargetCoords = remember { mutableMapOf<String, Pair<Double, Double>>() }
     val lastCoordArrivalMs = remember { mutableMapOf<String, Long>() }
@@ -291,7 +279,6 @@ fun MapScreen(
         }
     }
 
-    // Cetuskan kemas kini pin peta apabila koordinat atau nama paparan ahli berubah secara masa nyata
     val coordSignature = remember(uiState.members) {
         uiState.members.map { "${it.uid}:${it.name}:${it.latitude}:${it.longitude}" }
     }
@@ -347,7 +334,6 @@ fun MapScreen(
                             val speedMps = (m.speedKmh / 3.6f).coerceAtLeast(1f)
                             val physicsDurationMs = ((distanceMeters / speedMps) * 1000f).toLong()
                             val travelMs = maxOf(physicsDurationMs, arrivalDeltaMs).coerceIn(2200L, 8500L)
-                            // Unjuran arah ke hadapan (Dead Reckoning 1.4s) supaya pin tidak tertinggal di belakang
                             val (drLat, drLng) = projectDeadReckoning(
                                 fromLat = prevRendered.first,
                                 fromLng = prevRendered.second,
@@ -411,7 +397,6 @@ fun MapScreen(
                         }
                         val tickNow = SystemClock.elapsedRealtime()
                         val isFinalFrame = anim.animatedFraction >= 0.995f
-                        // Hadkan kemas kini GeoJSON kepada ~30 FPS (33ms) supaya benang latar MapLibre kekal ringan
                         if (!isFinalFrame && (tickNow - lastGeoJsonPushMs) < 33L) return@addUpdateListener
                         lastGeoJsonPushMs = tickNow
 
@@ -438,7 +423,6 @@ fun MapScreen(
                                 }
                                 interpolatedList.add(m.copy(latitude = curLat, longitude = curLng))
                             } else {
-                                // Fasa Unjuran Arah Ke Hadapan (Dead Reckoning) sementara menunggu paket GPS seterusnya
                                 val drSpan = (plan.totalDurationMs - plan.travelDurationMs).coerceAtLeast(1L)
                                 val drFraction = ((elapsed - plan.travelDurationMs).toFloat() / drSpan.toFloat()).coerceIn(0f, 1f)
                                 val curLat = plan.targetLat + (plan.deadReckonLat - plan.targetLat) * drFraction
@@ -453,7 +437,6 @@ fun MapScreen(
 
                         MapMarkerHelper.updateMembers(map, interpolatedList)
 
-                        // Hadkan pergerakan kamera kepada ~22 FPS (45ms) untuk elak kamera tersangkut
                         if (latestIsFollowing && (isFinalFrame || (tickNow - lastCameraPushMs) >= 45L)) {
                             lastCameraPushMs = tickNow
                             followedLatLng?.let { pos ->
@@ -492,8 +475,9 @@ fun MapScreen(
         )
     }
 
-    // Dialog Tindakan Pantas apabila penanda ahli diketik terus di atas peta
+    // Dialog Tindakan Pantas (terbuka apabila tekan butang ⋮ pada kad atau ketik pin ahli di peta)
     mapActionMember?.let { member ->
+        val isOwner = uiState.familyGroup?.ownerId == currentUserId
         val isNotMe = member.uid != currentUserId
         var roadEst by remember(member.uid, myLocation?.latitude, myLocation?.longitude, member.latitude, member.longitude) {
             mutableStateOf(
@@ -600,6 +584,20 @@ fun MapScreen(
                             Text("Deringkan Telefon (Walaupun Senyap)")
                         }
                     }
+
+                    if (isOwner && isNotMe) {
+                        OutlinedButton(
+                            onClick = {
+                                mapActionMember = null
+                                viewModel.removeMember(member)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.PersonRemove, null, tint = MaterialTheme.colorScheme.error)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Keluarkan dari Keluarga", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -648,7 +646,7 @@ fun MapScreen(
         )
     }
 
-    // Dialog Cipta Zon Selamat apabila pengguna tekan lama (Long-Press) di atas peta
+    // Dialog Cipta Zon Selamat Keluarga apabila pengguna tekan lama (Long-Press) di atas peta
     longPressZoneCoords?.let { tappedLatLng ->
         AlertDialog(
             onDismissRequest = { longPressZoneCoords = null },
@@ -673,34 +671,6 @@ fun MapScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = !longPressZonePrivate,
-                            onClick = { longPressZonePrivate = false },
-                            label = { Text("Keluarga") },
-                            leadingIcon = { Icon(Icons.Default.Group, null, Modifier.size(16.dp)) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilterChip(
-                            selected = longPressZonePrivate,
-                            onClick = { longPressZonePrivate = true },
-                            label = { Text("Peribadi") },
-                            leadingIcon = { Icon(Icons.Default.Lock, null, Modifier.size(16.dp)) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Text(
-                        text = if (longPressZonePrivate) {
-                            "Disimpan di telefon ini sahaja (rahsia)."
-                        } else {
-                            "Dikongsi dengan semua ahli keluarga."
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                     Column {
                         Text(
                             text = "Jejari Zon: ${longPressZoneRadius.roundToInt()} meter",
@@ -723,8 +693,7 @@ fun MapScreen(
                             name = longPressZoneName,
                             lat = tappedLatLng.latitude,
                             lng = tappedLatLng.longitude,
-                            radiusMeters = longPressZoneRadius,
-                            isPrivate = longPressZonePrivate
+                            radiusMeters = longPressZoneRadius
                         )
                         longPressZoneCoords = null
                         longPressZoneName = ""
@@ -770,39 +739,6 @@ fun MapScreen(
         )
     }
 
-    if (showInviteDialog) {
-        val code = uiState.familyGroup?.inviteCode ?: "-"
-        AlertDialog(
-            onDismissRequest = { showInviteDialog = false },
-            title = { Text(uiState.familyGroup?.familyName ?: "Kod Jemputan") },
-            text = {
-                Column {
-                    Text("Kongsi kod ini bersama PIN 6-digit kepada ahli keluarga:")
-                    Spacer(Modifier.height(12.dp))
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(code, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                            IconButton(onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("Kod KeluargaMY360", code))
-                                Toast.makeText(context, "Kod jemputan disalin!", Toast.LENGTH_SHORT).show()
-                            }) { Icon(Icons.Default.ContentCopy, "Salin") }
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showInviteDialog = false }) { Text("Tutup") } }
-        )
-    }
-
     Scaffold(
         topBar = {
             if (!isFullscreenMap) {
@@ -822,8 +758,15 @@ fun MapScreen(
                         }
                     },
                     actions = {
-                        TextButton(onClick = { showInviteDialog = true }) { Text("Kod Jemputan") }
-                        IconButton(onClick = onSignOut) { Icon(Icons.AutoMirrored.Filled.ExitToApp, "Log Keluar") }
+                        FilledTonalButton(
+                            onClick = { viewModel.sendSafeCheckIn() },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.padding(end = 8.dp).height(36.dp)
+                        ) {
+                            Icon(Icons.Default.CheckCircle, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Saya Selamat", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 )
             }
@@ -930,7 +873,6 @@ fun MapScreen(
                                     isCameraFollowing = false
                                 }
                             }
-                            // Ketik penanda ahli terus di atas peta untuk fokus & tindakan pantas
                             map.addOnMapClickListener { tapPoint ->
                                 val clickedUid = MapMarkerHelper.findClickedMemberUid(map, tapPoint)
                                 if (clickedUid != null) {
@@ -956,12 +898,10 @@ fun MapScreen(
                                 }
                                 false
                             }
-                            // Tekan lama (Long-Press) mana-mana titik atas peta untuk cipta Zon Selamat terus di lokasi tersebut
                             map.addOnMapLongClickListener { point ->
                                 longPressZoneCoords = point
                                 longPressZoneName = ""
                                 longPressZoneRadius = 150f
-                                longPressZonePrivate = false
                                 true
                             }
                             map.setStyle(buildMapStyle(mapStyleMode)) { style ->
@@ -977,7 +917,6 @@ fun MapScreen(
                     }
                 }
 
-                // Urus kitaran hayat MapView dengan bersih (termasuk bila bertukar tab) untuk elak kebocoran memori OpenGL
                 DisposableEffect(lifecycleOwner, mapView) {
                     var isStarted = false
                     var isResumed = false
@@ -1055,7 +994,6 @@ fun MapScreen(
                     modifier = Modifier.align(Alignment.TopStart).padding(14.dp)
                 )
 
-                // Butang Kawalan Kanan Atas: Tukar Mod Peta & Skrin Penuh
                 Column(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.align(Alignment.TopEnd).padding(14.dp)
@@ -1099,7 +1037,6 @@ fun MapScreen(
                     }
                 }
 
-                // Lencana ringkas ahli aktif (boleh diketik untuk tindakan pantas) semasa dalam mod skrin penuh
                 if (isFullscreenMap) {
                     uiState.selectedMember?.let { sel ->
                         val badgeGridKey = remember(
@@ -1226,16 +1163,23 @@ fun MapScreen(
                     shadowElevation = 8.dp,
                     shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
                 ) {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("Ahli Keluarga", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Column {
+                                Text("Ahli Keluarga", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "Tekan kad untuk fokus • Tekan ⋮ untuk tindakan",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = if (uiState.isTrackingEnabled) "GPS Aktif" else "GPS Dijeda",
+                                    text = if (uiState.isTrackingEnabled) "GPS Aktif" else "Dijeda",
                                     style = MaterialTheme.typography.labelMedium
                                 )
                                 Spacer(Modifier.width(6.dp))
@@ -1250,13 +1194,21 @@ fun MapScreen(
                         } else {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
                                 items(uiState.members, key = { it.uid }) { member ->
+                                    val isSelected = member.uid == uiState.selectedMember?.uid
                                     MemberCard(
                                         member = member,
-                                        isSelected = member.uid == uiState.selectedMember?.uid,
+                                        isSelected = isSelected,
                                         myLocation = myLocation,
                                         onClick = {
                                             isCameraFollowing = true
-                                            viewModel.selectMember(member)
+                                            if (isSelected) {
+                                                mapActionMember = member
+                                            } else {
+                                                viewModel.selectMember(member)
+                                            }
+                                        },
+                                        onMoreClick = {
+                                            mapActionMember = member
                                         }
                                     )
                                 }

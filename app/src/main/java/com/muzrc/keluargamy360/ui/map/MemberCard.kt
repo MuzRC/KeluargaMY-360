@@ -1,8 +1,5 @@
 package com.muzrc.keluargamy360.ui.map
 
-import android.content.Intent
-import android.net.Uri
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,7 +13,7 @@ import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,7 +27,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -47,9 +43,9 @@ fun MemberCard(
     member: DecryptedMemberLocation,
     isSelected: Boolean,
     myLocation: DecryptedMemberLocation? = null,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onMoreClick: (() -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val now = System.currentTimeMillis()
     val isOffline = member.updatedAt > 0L && (now - member.updatedAt) >= OFFLINE_THRESHOLD_MS
     val isMe = myLocation != null && myLocation.uid == member.uid
@@ -126,7 +122,7 @@ fun MemberCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(start = 12.dp, top = 11.dp, bottom = 11.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(contentAlignment = Alignment.BottomEnd) {
@@ -136,7 +132,7 @@ fun MemberCard(
                         contentDescription = member.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(46.dp)
                             .alpha(if (isOffline) 0.65f else 1f)
                             .clip(CircleShape)
                             .border(
@@ -148,7 +144,7 @@ fun MemberCard(
                 } else {
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(46.dp)
                             .clip(CircleShape)
                             .background(if (isOffline) Color(0xFF78909C) else MaterialTheme.colorScheme.primary),
                         contentAlignment = Alignment.Center
@@ -177,6 +173,7 @@ fun MemberCard(
             Spacer(modifier = Modifier.width(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
+                // Baris 1: Nama + Lencana Bergerak / Anda
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = member.name,
@@ -186,13 +183,22 @@ fun MemberCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (isMe) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "(Anda)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     if (!isOffline && member.speedKmh >= 5f) {
                         Spacer(modifier = Modifier.width(6.dp))
                         Icon(
                             imageVector = Icons.Default.DirectionsCar,
                             contentDescription = "Bergerak",
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Text(
                             text = " ${member.speedKmh.roundToInt()} km/j",
@@ -203,6 +209,7 @@ fun MemberCard(
                     }
                 }
 
+                // Baris 2: Alamat Semasa
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(top = 2.dp)
@@ -211,9 +218,9 @@ fun MemberCard(
                         imageVector = Icons.Default.LocationOn,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(13.dp)
                     )
-                    Spacer(modifier = Modifier.width(2.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
                     Text(
                         text = member.addressText,
                         style = MaterialTheme.typography.bodySmall,
@@ -223,24 +230,34 @@ fun MemberCard(
                     )
                 }
 
+                // Baris 3: Jarak & ETA (untuk ahli lain sahaja, tidak bercampur dengan masa)
+                if (!isMe && distanceLabel != null) {
+                    Text(
+                        text = distanceLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                }
+
+                // Baris 4: Status Masa Kemaskini / Luar Talian (diasingkan supaya tidak terpotong)
                 if (isOffline) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 3.dp)
+                        modifier = Modifier.padding(top = 2.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.CloudOff,
                             contentDescription = "Luar talian",
                             tint = Color(0xFFFF9800),
-                            modifier = Modifier.size(13.dp)
+                            modifier = Modifier.size(12.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        val offlineText = buildString {
-                            append("Luar talian • ${formatOfflineAge(member.updatedAt)}")
-                            if (distanceLabel != null) append(" • $distanceLabel")
-                        }
                         Text(
-                            text = offlineText,
+                            text = "Luar talian • ${formatOfflineAge(member.updatedAt)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFFFF9800),
                             fontWeight = FontWeight.SemiBold,
@@ -249,26 +266,13 @@ fun MemberCard(
                         )
                     }
                 } else {
-                    val statusSubtext = buildString {
-                        if (isMe) {
-                            append("Anda • ")
-                        } else if (distanceLabel != null) {
-                            append("$distanceLabel • ")
-                        }
-                        append(formatRelativeTime(member.updatedAt))
-                    }
                     Text(
-                        text = statusSubtext,
+                        text = formatRelativeTime(member.updatedAt),
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (distanceLabel != null && !isMe) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        fontWeight = if (distanceLabel != null && !isMe) FontWeight.Medium else FontWeight.Normal,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 2.dp)
+                        modifier = Modifier.padding(top = 1.dp)
                     )
                 }
             }
@@ -281,7 +285,7 @@ fun MemberCard(
                     imageVector = if (member.isCharging) Icons.Default.BatteryChargingFull else Icons.Default.BatteryStd,
                     contentDescription = "Bateri",
                     tint = batteryColor,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(19.dp)
                 )
                 Text(
                     text = "${member.batteryLevel}%",
@@ -291,27 +295,15 @@ fun MemberCard(
                 )
             }
 
-            Spacer(modifier = Modifier.width(4.dp))
-
-            // Butang Navigasi Terus ke Lokasi Ahli (Waze / Google Maps)
-            IconButton(
-                onClick = {
-                    val uri = Uri.parse(
-                        "geo:${member.latitude},${member.longitude}?q=${member.latitude},${member.longitude}(${Uri.encode(member.name)})"
+            // Butang Menu Tindakan Pantas (Navigasi, Laluan 7 Hari, Deringkan, Gelaran)
+            if (onMoreClick != null) {
+                IconButton(onClick = onMoreClick) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Tindakan ${member.name}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    val navIntent = Intent(Intent.ACTION_VIEW, uri)
-                    try {
-                        context.startActivity(Intent.createChooser(navIntent, "Buka laluan ke ${member.name}"))
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "Tiada aplikasi peta/navigasi dijumpai.", Toast.LENGTH_SHORT).show()
-                    }
                 }
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Navigation,
-                    contentDescription = "Arah ke ${member.name}",
-                    tint = MaterialTheme.colorScheme.primary
-                )
             }
         }
     }
@@ -320,8 +312,8 @@ fun MemberCard(
 private fun formatRelativeTime(timestamp: Long): String {
     val diffSec = ((System.currentTimeMillis() - timestamp) / 1000L).coerceAtLeast(0L)
     return when {
-        diffSec < 60 -> "Dikemas kini baru sebentar tadi"
-        diffSec < 3600 -> "Dikemas kini ${diffSec / 60} minit lalu"
+        diffSec < 60 -> "Dikemas kini sebentar tadi"
+        diffSec < 3600 -> "Dikemas kini ${diffSec / 60} min lalu"
         diffSec < 86400 -> "Dikemas kini ${diffSec / 3600} jam lalu"
         else -> "Dikemas kini ${diffSec / 86400} hari lalu"
     }

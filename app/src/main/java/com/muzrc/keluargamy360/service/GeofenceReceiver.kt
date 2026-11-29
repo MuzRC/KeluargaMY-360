@@ -16,7 +16,6 @@ import com.muzrc.keluargamy360.MainActivity
 import com.muzrc.keluargamy360.data.local.SecureStorage
 import com.muzrc.keluargamy360.data.repository.LocationRepository
 import com.muzrc.keluargamy360.util.NotificationSoundHelper
-import com.muzrc.keluargamy360.util.PrivateZoneLogHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,20 +40,15 @@ class GeofenceReceiver : BroadcastReceiver() {
             ?: secureStorage.getCachedUserName()
             ?: "Ahli Keluarga"
         val cooldownPrefs = context.getSharedPreferences("keluargamy360_geofence_cooldown", Context.MODE_PRIVATE)
-        val statePrefs = context.getSharedPreferences("keluargamy360_private_zone_state", Context.MODE_PRIVATE)
+        val statePrefs = context.getSharedPreferences("keluargamy360_zone_state", Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
 
-        val privatePlaces = secureStorage.getPrivatePlaces()
         val familyPlaces = secureStorage.getFamilyPlaces()
         val pendingFamilyAlerts = mutableListOf<String>()
 
         for (geofence in triggeringGeofences) {
             val placeName = geofence.requestId
-            val privatePlace = privatePlaces.find { it.name == placeName }
-            val familyPlace = if (privatePlace == null) familyPlaces.find { it.name == placeName } else null
-
-            // Abaikan geofence lapuk/sudah dipadam supaya zon peribadi lama tidak terbocor ke keluarga
-            if (privatePlace == null && familyPlace == null) continue
+            val familyPlace = familyPlaces.find { it.name == placeName } ?: continue
 
             val eventKey = "${placeName}_$transition"
             val lastTriggered = cooldownPrefs.getLong(eventKey, 0L)
@@ -63,30 +57,20 @@ class GeofenceReceiver : BroadcastReceiver() {
             if (now - lastTriggered < 600_000L) continue
             cooldownPrefs.edit().putLong(eventKey, now).apply()
 
-            if (privatePlace != null) {
-                val localMsg = if (isEnter) {
-                    "Anda telah tiba di zon peribadi: $placeName."
-                } else {
-                    "Anda telah keluar dari zon peribadi: $placeName."
-                }
-                showGeofenceNotification(context, "Zon Peribadi: $placeName", localMsg)
-                statePrefs.edit().putBoolean("inside_${privatePlace.placeId}", isEnter).apply()
-                PrivateZoneLogHelper.appendEvent(context, placeName, isEnter)
-            } else if (familyPlace != null) {
-                val localMsg = if (isEnter) {
-                    "Anda telah tiba di zon selamat: $placeName."
-                } else {
-                    "Anda telah keluar dari zon selamat: $placeName."
-                }
-                val familyMsg = if (isEnter) {
-                    "[MASUK] $userName telah tiba di zon selamat: $placeName."
-                } else {
-                    "[KELUAR] $userName telah keluar dari zon selamat: $placeName."
-                }
-                showGeofenceNotification(context, "Kemas Kini Zon: $placeName", localMsg)
-                statePrefs.edit().putBoolean("inside_${familyPlace.placeId}", isEnter).apply()
-                pendingFamilyAlerts.add(familyMsg)
+            val localMsg = if (isEnter) {
+                "Anda telah tiba di zon selamat: $placeName."
+            } else {
+                "Anda telah keluar dari zon selamat: $placeName."
             }
+            val familyMsg = if (isEnter) {
+                "[MASUK] $userName telah tiba di zon selamat: $placeName."
+            } else {
+                "[KELUAR] $userName telah keluar dari zon selamat: $placeName."
+            }
+
+            showGeofenceNotification(context, "Kemas Kini Zon: $placeName", localMsg)
+            statePrefs.edit().putBoolean("inside_${familyPlace.placeId}", isEnter).apply()
+            pendingFamilyAlerts.add(familyMsg)
         }
 
         if (pendingFamilyAlerts.isNotEmpty()) {

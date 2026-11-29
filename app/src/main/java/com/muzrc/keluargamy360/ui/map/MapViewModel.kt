@@ -152,7 +152,6 @@ class MapViewModel(
                     }
                 }?.awaitAll()
 
-                // Segarkan nama ahli di UI sebaik profil dari Firestore selesai dimuatkan
                 _uiState.update { state ->
                     if (state.members.isEmpty()) state
                     else {
@@ -172,7 +171,7 @@ class MapViewModel(
             }
         }
 
-        // 1. Lokasi ahli masa nyata (dekripsi selari + kemas kini serta-merta tanpa tunggu Geocoder)
+        // 1. Lokasi ahli masa nyata
         locationsListener?.remove()
         locationsListener = db.collection("families").document(familyId)
             .collection("locations")
@@ -226,7 +225,6 @@ class MapViewModel(
                         }
                     }
 
-                    // Paparkan pin & kelajuan di peta serta-merta (0ms lag)
                     _uiState.update { state ->
                         val updatedSelected = state.selectedMember?.let { sel ->
                             immediateList.find { it.uid == sel.uid }
@@ -238,7 +236,6 @@ class MapViewModel(
                         )
                     }
 
-                    // Cari nama jalan secara berasingan di background hanya jika rangkaian laju & tiada VPN
                     if (!isVpnOrSlowNetwork() && immediateList.isNotEmpty()) {
                         launch(Dispatchers.IO) {
                             var anyResolved = false
@@ -264,7 +261,7 @@ class MapViewModel(
                 }
             }
 
-        // 2. Zon Selamat (Keluarga + Peribadi)
+        // 2. Zon Selamat Keluarga
         placesListener?.remove()
         placesListener = db.collection("families").document(familyId)
             .collection("places")
@@ -274,9 +271,8 @@ class MapViewModel(
                     it.toObject(SafePlace::class.java)?.copy(isPrivate = false)
                 }
                 secureStorage.saveFamilyPlaces(familyPlaces)
-                val combinedPlaces = familyPlaces + secureStorage.getPrivatePlaces()
-                _uiState.update { it.copy(safePlaces = combinedPlaces) }
-                registerSystemGeofences(combinedPlaces)
+                _uiState.update { it.copy(safePlaces = familyPlaces) }
+                registerSystemGeofences(familyPlaces)
             }
 
         // 3. Log Aktiviti Keluarga & Amaran Masa Nyata
@@ -373,10 +369,6 @@ class MapViewModel(
         _uiState.update { it.copy(selectedMember = member) }
     }
 
-    /**
-     * Menetapkan nama panggilan peribadi pada telefon sendiri untuk mana-mana ahli (termasuk diri sendiri)
-     * dan terus menyegarkan senarai, peta, serta lencana secara masa nyata tanpa perlu tutup aplikasi.
-     */
     fun setMemberNickname(targetUid: String, nickname: String) {
         val cleanNickname = nickname.trim()
         secureStorage.saveMemberNickname(targetUid, cleanNickname)
@@ -503,7 +495,6 @@ class MapViewModel(
         if (cleanName.isBlank()) return
         val uid = currentUserId
 
-        // Kemas kini UI tempatan & cache nama latar belakang secara masa nyata serta-merta
         secureStorage.saveCachedUserName(cleanName)
         userProfilesCache[uid] = (userProfilesCache[uid] ?: User(uid = uid)).copy(name = cleanName)
         val effectiveName = resolveEffectiveDisplayName(uid, cleanName)
@@ -650,36 +641,11 @@ class MapViewModel(
         }
     }
 
-    fun addSafePlace(name: String, lat: Double, lng: Double, radiusMeters: Float, isPrivate: Boolean) {
+    fun addSafePlace(name: String, lat: Double, lng: Double, radiusMeters: Float) {
         val uid = currentUserId
+        val familyId = secureStorage.getFamilyId() ?: return
         if (uid.isBlank() || name.isBlank()) return
 
-        if (isPrivate) {
-            val currentPrivate = secureStorage.getPrivatePlaces().toMutableList()
-            val newPlace = SafePlace(
-                placeId = "priv_${System.currentTimeMillis()}",
-                name = name.trim(),
-                latitude = lat,
-                longitude = lng,
-                radiusMeters = radiusMeters,
-                createdBy = uid,
-                isPrivate = true
-            )
-            currentPrivate.add(newPlace)
-            secureStorage.savePrivatePlaces(currentPrivate)
-
-            val combined = _uiState.value.safePlaces.filter { !it.isPrivate } + currentPrivate
-            _uiState.update {
-                it.copy(
-                    safePlaces = combined,
-                    statusMessage = "Zon peribadi '${newPlace.name}' disimpan di telefon."
-                )
-            }
-            registerSystemGeofences(combined)
-            return
-        }
-
-        val familyId = secureStorage.getFamilyId() ?: return
         viewModelScope.launch {
             try {
                 val docRef = db.collection("families").document(familyId).collection("places").document()
@@ -693,23 +659,37 @@ class MapViewModel(
                     isPrivate = false
                 )
                 docRef.set(place).await()
-                _uiState.update { it.copy(statusMessage = "Zon keluarga '${place.name}' berjaya dikongsi.") }
+                _uiState.update { it.copy(statusMessage = "Zon selamat '${place.name}' berjaya ditambah.") }
             } catch (e: Exception) {
                 _uiState.update { it.copy(statusMessage = "Gagal menambah zon: ${e.message}") }
             }
         }
     }
 
-    fun deleteSafePlace(place: SafePlace) {
-        if (place.isPrivate) {
-            val updatedPrivate = secureStorage.getPrivatePlaces().filter { it.placeId != place.placeId }
-            secureStorage.savePrivatePlaces(updatedPrivate)
-            val combined = _uiState.value.safePlaces.filter { !it.isPrivate } + updatedPrivate
-            _uiState.update { it.copy(safePlaces = combined) }
-            registerSystemGeofences(combined)
-            return
-        }
+    fun updateSafePlace(place: SafePlace, newName: String, newRadiusMeters: Float) {
+        val familyId = secureStorage.getFamilyId() ?: return
+        val cleanName = newName.trim()
+        if (cleanName.isBlank()) return
 
+        viewModelScope.launch {
+            try {
+                db.collection("families").document(familyId)
+                    .collection("places").document(place.placeId)
+                    .update(
+                        mapOf(
+                            "name" to cleanName,
+                            "radiusMeters" to newRadiusMeters
+                        )
+                    )
+                    .await()
+                _uiState.update { it.copy(statusMessage = "Zon '$cleanName' berjaya dikemas kini.") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(statusMessage = "Gagal mengemas kini zon: ${e.message}") }
+            }
+        }
+    }
+
+    fun deleteSafePlace(place: SafePlace) {
         val familyId = secureStorage.getFamilyId() ?: return
         viewModelScope.launch {
             try {
@@ -717,7 +697,9 @@ class MapViewModel(
                     .collection("places").document(place.placeId)
                     .delete()
                     .await()
-            } catch (_: Exception) {
+                _uiState.update { it.copy(statusMessage = "Zon '${place.name}' telah dipadam.") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(statusMessage = "Gagal memadam zon: ${e.message}") }
             }
         }
     }
@@ -762,11 +744,6 @@ class MapViewModel(
         }
     }
 
-    /**
-     * Memaklumkan pelayan bahawa pengguna sedang membuka atau menutup skrin Peta.
-     * Mencetuskan mod GPS 2.5s (Active Viewing) pada telefon ahli keluarga dengan had masa 10 minit
-     * dan penampan tulis (throttle 3 minit) supaya kuota Firebase kekal rendah.
-     */
     fun notifyActiveViewing(isViewing: Boolean) {
         val familyId = secureStorage.getFamilyId() ?: return
         val uid = currentUserId
@@ -774,7 +751,6 @@ class MapViewModel(
 
         val now = System.currentTimeMillis()
         if (isViewing) {
-            // Jangan tulis berulang jika sesi Active Viewing baru sahaja dihantar < 3 minit lalu
             if (now - lastActiveViewSentMs < 180_000L) return
             lastActiveViewSentMs = now
             viewModelScope.launch(Dispatchers.IO) {
@@ -782,7 +758,7 @@ class MapViewModel(
                     db.collection("families").document(familyId)
                         .update(
                             mapOf(
-                                "activeViewingUntil" to (now + 600_000L), // Had automatik 10 minit
+                                "activeViewingUntil" to (now + 600_000L),
                                 "activeViewerUid" to uid
                             )
                         )

@@ -1,7 +1,5 @@
 package com.muzrc.keluargamy360.service
 
-import android.content.pm.ServiceInfo
-import androidx.core.app.ServiceCompat
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
@@ -12,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -24,6 +23,7 @@ import android.os.SystemClock
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.*
 import com.google.firebase.auth.FirebaseAuth
@@ -34,13 +34,11 @@ import com.muzrc.keluargamy360.MainActivity
 import com.muzrc.keluargamy360.R
 import com.muzrc.keluargamy360.data.local.SecureStorage
 import com.muzrc.keluargamy360.data.repository.LocationRepository
-import com.muzrc.keluargamy360.util.AppBatteryLogHelper
 import com.muzrc.keluargamy360.util.AppDiagnosticLogHelper
 import com.muzrc.keluargamy360.util.BatteryHelper
 import com.muzrc.keluargamy360.util.NotificationSoundHelper
 import com.muzrc.keluargamy360.util.OfflineRouteQueueHelper
 import com.muzrc.keluargamy360.util.PermissionHelper
-import com.muzrc.keluargamy360.util.PrivateZoneLogHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -94,12 +92,10 @@ class LocationTrackingService : Service(), SensorEventListener {
     private var lastUploadTimeMs: Long = 0L
     private var lastMovementTimeMs: Long = System.currentTimeMillis()
     private var lastEnteredStationaryMs: Long = 0L
+    private var lastDriftFlushTimeMs: Long = 0L
     private var lastSpeedKmh: Float = 0f
     private var currentProfile: PowerProfile = PowerProfile.MOVING_HIGH_BATTERY
-
-    private var lastBatteryLogTimeMs: Long = 0L
-    private var lastLoggedBatteryLevel: Int = -1
-    private var lastLoggedChargingState: Boolean? = null
+    private var hasLoggedServiceStart = false
 
     // Penapis sandaran accelerometer: memerlukan gerakan berterusan >= 8 saat
     private var sustainedMotionStartMs = 0L
@@ -138,7 +134,6 @@ class LocationTrackingService : Service(), SensorEventListener {
         locationRepository = LocationRepository(secureStorage)
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         activityTransitionClient = ActivityRecognition.getClient(this)
-        AppBatteryLogHelper.initBaseline()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -150,13 +145,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                 val loc = result.lastLocation ?: return
                 val now = System.currentTimeMillis()
                 val battery = BatteryHelper.getBatteryStatus(this@LocationTrackingService)
-
-                // Rekod aktiviti GPS khusus app kita mengikut ketepatan semasa
-                val isHighAccProfile = currentProfile == PowerProfile.ACTIVE_VIEWING ||
-                        currentProfile == PowerProfile.MOVING_CHARGING ||
-                        currentProfile == PowerProfile.MOVING_HIGH_BATTERY ||
-                        currentProfile == PowerProfile.MOVING_MEDIUM_BATTERY
-                AppBatteryLogHelper.recordGpsFix(isHighAccuracy = isHighAccProfile)
 
                 val prevLoc = lastUploadedLocation
                 val movedDistance = prevLoc?.distanceTo(loc) ?: Float.MAX_VALUE
@@ -178,9 +166,9 @@ class LocationTrackingService : Service(), SensorEventListener {
                     MIN_DISPLACEMENT_METERS
                 }
 
-                // 1b. Sandaran pengesan Zon Peribadi & Zon Keluarga menggunakan koordinat GPS
+                // 1b. Sandaran pengesan Zon Selamat Keluarga menggunakan koordinat GPS
                 if (isAccurateFix && isFreshFix) {
-                    evaluatePrivateZonesByGps(loc, now)
+                    evaluateFamilyZonesByGps(loc, now)
                 }
 
                 // 2. Penapis 5-Lapisan Anti-Kelajuan Palsu & Anti-Teleport:
@@ -255,7 +243,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                 }
                 val isBounceBack = if (currentBearing != null && previousMoveBearingDeg != null) {
                     val diff = abs(((currentBearing - previousMoveBearingDeg!! + 540f) % 360f) - 180f)
-                    diff >= 150f && movedDistance < 65f // Melantun patah balik 180 darjah dalam jarak dekat
+                    diff >= 150f && movedDistance < 65f
                 } else {
                     false
                 }
@@ -294,7 +282,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                     0f
                 } else {
                     val candidateSpeed = when {
-                        // Jika kelajuan cip GPS sah & selaras dengan jarak fizikal
                         isChipSpeedTrustworthy && rawGpsSpeedKmh >= 4f && physicalSpeedKmh >= 3f -> {
                             minOf(rawGpsSpeedKmh, physicalSpeedKmh * 1.5f)
                         }
@@ -304,7 +291,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                         else -> 0f
                     }.coerceIn(0f, MAX_PLAUSIBLE_SPEED_KMH)
 
-                    // Hadkan lonjakan pecutan mustahil jika tidak disokong kelajuan cip GPS yang selaras
                     val chipAndPhysicsAgree = isChipSpeedTrustworthy &&
                         rawGpsSpeedKmh >= 4f &&
                         abs(rawGpsSpeedKmh - physicalSpeedKmh) <= max(20f, physicalSpeedKmh * 0.35f)
@@ -331,7 +317,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                 val wasStationaryBeforeMove = (now - lastMovementTimeMs) >= IDLE_THRESHOLD_MS
                 if (isConfirmedMoving && prevLoc != null) {
                     lastMovementTimeMs = now
-                    // Tetapkan semula bendera amaran berhenti lama apabila kenderaan bergerak semula (> 60m)
                     if (movedDistance >= 60f) {
                         sentStopWarningToDriver = false
                         sentExtendedStopToFamily = false
@@ -354,7 +339,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                         )
                     }
                 } else if (prevLoc != null && !isTeleportJump) {
-                    // Semak Amaran Berhenti Lama Di Luar Zon Selamat semasa pengguna berhenti
                     evaluateExtendedUnscheduledStop(loc, now)
                 }
 
@@ -397,8 +381,8 @@ class LocationTrackingService : Service(), SensorEventListener {
                     consecutiveSpeedLimitHits = 0
                 }
 
-                // 5. Kemas kini profil kuasa adaptif & log bateri app
-                evaluateProfileAndBattery(now, battery.level, battery.isCharging)
+                // 5. Kemas kini profil kuasa adaptif
+                evaluatePowerProfile(now, battery.level, battery.isCharging)
 
                 // 6. Muat naik ke Firestore atau simpan ke barisan luar talian (Offline Route Queue)
                 val heartbeatMs = if (currentProfile == PowerProfile.STATIONARY_LOW_BATTERY) {
@@ -436,12 +420,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                                 context = this@LocationTrackingService
                             )
                             if (liveSent) {
-                                AppBatteryLogHelper.recordFirestoreUpload()
-                                // Hantar semua titik laluan luar talian yang tertunggak sebaik internet pulih
-                                val flushedCount = locationRepository.flushOfflineRouteQueue(this@LocationTrackingService)
-                                if (flushedCount > 0) {
-                                    AppBatteryLogHelper.recordFirestoreUpload()
-                                }
+                                locationRepository.flushOfflineRouteQueue(this@LocationTrackingService)
                             }
                         } else {
                             AppDiagnosticLogHelper.logSyncIssue(
@@ -460,15 +439,12 @@ class LocationTrackingService : Service(), SensorEventListener {
                             }
                             if (prevHist == null || prevHist.distanceTo(loc) >= histStepMeters) {
                                 lastHistoryLocation = loc
-                                val historySent = locationRepository.appendHistoryPoint(
+                                locationRepository.appendHistoryPoint(
                                     latitude = uploadLat,
                                     longitude = uploadLng,
                                     context = this@LocationTrackingService,
                                     recordedAtMs = now
                                 )
-                                if (historySent) {
-                                    AppBatteryLogHelper.recordFirestoreUpload()
-                                }
                             }
                         }
                     } finally {
@@ -480,7 +456,7 @@ class LocationTrackingService : Service(), SensorEventListener {
 
         setupStopSnoozeReceiver()
         setupActiveViewingListener()
-        startAppBatteryMonitorLoop()
+        startBackgroundMonitorLoop()
     }
 
     private fun computeFixElapsedSeconds(prevLoc: Location?, currLoc: Location): Float {
@@ -516,7 +492,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                 val currentEffectiveMs = baseThresholdMs + stopAlertExtraDelayMs
                 val nextTargetMs = max(currentStoppedMs, currentEffectiveMs) + 1_800_000L
 
-                // Tangguhkan pemasa amaran berhenti sahaja (+30m) tanpa menghalang GPS masuk mod tidur
                 stopAlertExtraDelayMs = (nextTargetMs - baseThresholdMs).coerceAtLeast(1_800_000L)
                 sentStopWarningToDriver = false
                 sentExtendedStopToFamily = false
@@ -538,12 +513,6 @@ class LocationTrackingService : Service(), SensorEventListener {
         )
     }
 
-    /**
-     * Mendengar isyarat Active Viewing pada dokumen keluarga.
-     * Apabila ahli lain membuka tab Peta, GPS dinaikkan kepada 2.5s sehingga maksimum 10 minit,
-     * dan automatik kembali ke profil jimat bateri sebaik tamat tempoh atau peta ditutup.
-     * Akan menyambung semula secara automatik apabila pengguna selesai log masuk / bertukar keluarga.
-     */
     private fun setupActiveViewingListener() {
         val familyId = secureStorage.getFamilyId()?.takeIf { it.isNotBlank() }
         val myUid = FirebaseAuth.getInstance().currentUser?.uid?.takeIf { it.isNotBlank() }
@@ -573,7 +542,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                 val viewerUid = snap.getString("activeViewerUid").orEmpty()
                 val now = System.currentTimeMillis()
 
-                // Hanya aktifkan jika ahli LAIN yang sedang melihat peta & belum melebihi had 10 minit
                 val cappedUntil = if (viewerUid.isNotBlank() && viewerUid != myUid && untilMs > now) {
                     minOf(untilMs, now + ACTIVE_VIEWING_MAX_MS)
                 } else {
@@ -595,7 +563,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                         extraDetail = if (isNowActive) "Had masa automatik: 10 minit" else "Tamat tempoh / Peta ditutup"
                     )
                     val battery = BatteryHelper.getBatteryStatus(this)
-                    evaluateProfileAndBattery(now, battery.level, battery.isCharging)
+                    evaluatePowerProfile(now, battery.level, battery.isCharging)
                 }
             }
     }
@@ -611,11 +579,6 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
     }
 
-    /**
-     * Mendaftarkan Android Activity Recognition API (perkakasan rendah tenaga Google)
-     * supaya mod tidur hanya bangun apabila sistem mengesahkan pengguna berjalan, berlari,
-     * berbasikal, atau memandu—mengabaikan pergerakan memegang telefon di tangan.
-     */
     @SuppressLint("MissingPermission")
     private fun setupActivityRecognition() {
         if (isActivityRecognitionActive || !hasActivityRecognitionPermission()) return
@@ -637,7 +600,6 @@ class LocationTrackingService : Service(), SensorEventListener {
                                 isSystemConfirmedStill = false
                                 val now = System.currentTimeMillis()
 
-                                // Jika bertukar kepada berjalan kaki selepas memandu, mula kira tempoh berjalan
                                 if (event.activityType == DetectedActivity.WALKING ||
                                     event.activityType == DetectedActivity.RUNNING
                                 ) {
@@ -665,7 +627,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                                 }
                                 lastMovementTimeMs = now
                                 val battery = BatteryHelper.getBatteryStatus(this@LocationTrackingService)
-                                evaluateProfileAndBattery(now, battery.level, battery.isCharging)
+                                evaluatePowerProfile(now, battery.level, battery.isCharging)
                                 break
                             }
                         }
@@ -701,7 +663,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                 ?.addOnSuccessListener {
                     isActivityRecognitionActive = true
                     val battery = BatteryHelper.getBatteryStatus(this)
-                    evaluateProfileAndBattery(System.currentTimeMillis(), battery.level, battery.isCharging)
+                    evaluatePowerProfile(System.currentTimeMillis(), battery.level, battery.isCharging)
                 }
                 ?.addOnFailureListener {
                     isActivityRecognitionActive = false
@@ -729,11 +691,7 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
     }
 
-    /**
-     * Pemasa latar belakang bebas (setiap 60 saat) supaya log bateri app, pertukaran mod tidur,
-     * sambungan semula Active Viewing, dan penghantaran laluan luar talian tetap berjalan walaupun telefon pegun.
-     */
-    private fun startAppBatteryMonitorLoop() {
+    private fun startBackgroundMonitorLoop() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             while (isActive) {
@@ -745,20 +703,21 @@ class LocationTrackingService : Service(), SensorEventListener {
                     if (!isActivityRecognitionActive && hasActivityRecognitionPermission()) {
                         setupActivityRecognition()
                     }
-                    evaluateProfileAndBattery(now, battery.level, battery.isCharging)
+                    evaluatePowerProfile(now, battery.level, battery.isCharging)
                     lastUploadedLocation?.let { stationaryLoc ->
                         evaluateExtendedUnscheduledStop(stationaryLoc, now)
                     }
                 }
 
-                // Jika ada rekod laluan luar talian tertunggak dan sambungan internet sudah pulih
+                if ((now - lastDriftFlushTimeMs) >= DRIFT_FLUSH_INTERVAL_MS) {
+                    lastDriftFlushTimeMs = now
+                    AppDiagnosticLogHelper.flushGpsDriftSummary(this@LocationTrackingService)
+                }
+
                 if (OfflineRouteQueueHelper.isNetworkAvailable(this@LocationTrackingService)) {
                     if (uploadMutex.tryLock()) {
                         try {
-                            val flushed = locationRepository.flushOfflineRouteQueue(this@LocationTrackingService)
-                            if (flushed > 0) {
-                                AppBatteryLogHelper.recordFirestoreUpload()
-                            }
+                            locationRepository.flushOfflineRouteQueue(this@LocationTrackingService)
                         } finally {
                             uploadMutex.unlock()
                         }
@@ -768,7 +727,7 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
     }
 
-    private fun evaluateProfileAndBattery(now: Long, batteryLevel: Int, isCharging: Boolean) {
+    private fun evaluatePowerProfile(now: Long, batteryLevel: Int, isCharging: Boolean) {
         synchronized(profileLock) {
             val stationaryDuration = now - lastMovementTimeMs
             val isStationary = stationaryDuration >= IDLE_THRESHOLD_MS
@@ -779,62 +738,17 @@ class LocationTrackingService : Service(), SensorEventListener {
             )
 
             if (targetProfile != currentProfile) {
-                val oldProfile = currentProfile
                 currentProfile = targetProfile
                 if (targetProfile == PowerProfile.STATIONARY_NORMAL ||
                     targetProfile == PowerProfile.STATIONARY_LOW_BATTERY
                 ) {
                     lastEnteredStationaryMs = now
                 }
-                AppBatteryLogHelper.logAppUsageCheckpoint(
-                    context = this,
-                    reason = "Tukar Mod -> ${targetProfile.name}",
-                    profileName = oldProfile.name,
-                    phoneBatteryLevel = batteryLevel,
-                    isCharging = isCharging
-                )
-                lastBatteryLogTimeMs = now
-                lastLoggedBatteryLevel = batteryLevel
-                lastLoggedChargingState = isCharging
                 restartLocationUpdates()
-            } else {
-                evaluatePeriodicAppBatteryLog(now, batteryLevel, isCharging)
             }
 
-            // Sensor accelerometer hanya dihidupkan sebagai sandaran bangun jika Activity Recognition tiada
             val needFallbackWakeupSensor = isStationary && !isActivityRecognitionActive
             updateSensorState(needFallbackWakeupSensor)
-        }
-    }
-
-    private fun evaluatePeriodicAppBatteryLog(now: Long, batteryLevel: Int, isCharging: Boolean) {
-        if (lastLoggedBatteryLevel == -1) {
-            lastLoggedBatteryLevel = batteryLevel
-            lastLoggedChargingState = isCharging
-            return
-        }
-
-        val chargingChanged = lastLoggedChargingState != null && lastLoggedChargingState != isCharging
-        val batteryStepReached = abs(batteryLevel - lastLoggedBatteryLevel) >= 5
-        val periodicIntervalReached = (now - lastBatteryLogTimeMs) >= APP_BATTERY_LOG_INTERVAL_MS
-
-        if (chargingChanged || batteryStepReached || periodicIntervalReached) {
-            val reason = when {
-                chargingChanged -> if (isCharging) "Mula Mengecas" else "Cabut Pengecas"
-                batteryStepReached -> "Perubahan 5% Bateri"
-                else -> "Laporan 30 Minit"
-            }
-            AppBatteryLogHelper.logAppUsageCheckpoint(
-                context = this,
-                reason = reason,
-                profileName = currentProfile.name,
-                phoneBatteryLevel = batteryLevel,
-                isCharging = isCharging
-            )
-            AppDiagnosticLogHelper.flushGpsDriftSummary(this)
-            lastBatteryLogTimeMs = now
-            lastLoggedBatteryLevel = batteryLevel
-            lastLoggedChargingState = isCharging
         }
     }
 
@@ -865,11 +779,11 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
     }
 
-    private fun evaluatePrivateZonesByGps(loc: Location, now: Long) {
-        val allPlaces = secureStorage.getPrivatePlaces() + secureStorage.getFamilyPlaces()
+    private fun evaluateFamilyZonesByGps(loc: Location, now: Long) {
+        val allPlaces = secureStorage.getFamilyPlaces()
         if (allPlaces.isEmpty()) return
 
-        val statePrefs = getSharedPreferences("keluargamy360_private_zone_state", Context.MODE_PRIVATE)
+        val statePrefs = getSharedPreferences("keluargamy360_zone_state", Context.MODE_PRIVATE)
         val cooldownPrefs = getSharedPreferences("keluargamy360_geofence_cooldown", Context.MODE_PRIVATE)
         val distanceResult = FloatArray(1)
         val userName = FirebaseAuth.getInstance().currentUser?.displayName?.takeIf { it.isNotBlank() }
@@ -913,33 +827,23 @@ class LocationTrackingService : Service(), SensorEventListener {
 
                 if (now - lastTriggered >= 600_000L) {
                     cooldownPrefs.edit().putLong(cooldownKey, now).apply()
-                    if (place.isPrivate) {
-                        PrivateZoneLogHelper.appendEvent(this, place.name, isInsideNow)
-                        val msg = if (isInsideNow) {
-                            "Anda telah tiba di zon peribadi: ${place.name}."
-                        } else {
-                            "Anda telah keluar dari zon peribadi: ${place.name}."
-                        }
-                        showPrivateZoneNotification("Zon Peribadi: ${place.name}", msg)
+                    val localMsg = if (isInsideNow) {
+                        "Anda telah tiba di zon selamat: ${place.name}."
                     } else {
-                        val localMsg = if (isInsideNow) {
-                            "Anda telah tiba di zon selamat: ${place.name}."
-                        } else {
-                            "Anda telah keluar dari zon selamat: ${place.name}."
-                        }
-                        val familyMsg = if (isInsideNow) {
-                            "[MASUK] $userName telah tiba di zon selamat: ${place.name}."
-                        } else {
-                            "[KELUAR] $userName telah keluar dari zon selamat: ${place.name}."
-                        }
-                        showPrivateZoneNotification("Kemas Kini Zon: ${place.name}", localMsg)
-                        serviceScope.launch {
-                            withTimeoutOrNull(4500L) {
-                                locationRepository.postFamilyAlert(
-                                    type = "GEOFENCE",
-                                    message = familyMsg
-                                )
-                            }
+                        "Anda telah keluar dari zon selamat: ${place.name}."
+                    }
+                    val familyMsg = if (isInsideNow) {
+                        "[MASUK] $userName telah tiba di zon selamat: ${place.name}."
+                    } else {
+                        "[KELUAR] $userName telah keluar dari zon selamat: ${place.name}."
+                    }
+                    showZoneNotification("Kemas Kini Zon: ${place.name}", localMsg)
+                    serviceScope.launch {
+                        withTimeoutOrNull(4500L) {
+                            locationRepository.postFamilyAlert(
+                                type = "GEOFENCE",
+                                message = familyMsg
+                            )
                         }
                     }
                 }
@@ -987,7 +891,7 @@ class LocationTrackingService : Service(), SensorEventListener {
         NotificationManagerCompat.from(this).notify(STOP_WARNING_NOTIF_ID, notification)
     }
 
-    private fun showPrivateZoneNotification(title: String, body: String) {
+    private fun showZoneNotification(title: String, body: String) {
         if (ActivityCompat.checkSelfPermission(
                 this,
                 Manifest.permission.POST_NOTIFICATIONS
@@ -1035,20 +939,12 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
     }
 
-    /**
-     * Memantau jika pengguna yang sedang memandu (>= 2 km atau >= 35 km/j) berhenti terlalu lama
-     * di luar mana-mana Zon Selamat (Keluarga atau Peribadi).
-     * 5 minit sebelum had masa tamat, notifikasi peringatan senyap dihantar kepada pemandu dahulu.
-     */
     private fun evaluateExtendedUnscheduledStop(loc: Location, now: Long) {
         if (!secureStorage.isExtendedStopAlertEnabled()) return
 
-        // Hanya aktif selepas perjalanan kenderaan sahih (>= 2 km atau pernah laju >= 35 km/j)
         val wasDrivingTrip = currentTripDistanceMeters >= 2000f || currentTripPeakSpeedKmh >= 35f
         if (!wasDrivingTrip) return
 
-        // Jika sistem mengesan pemandu keluar berjalan kaki >= 30 saat (contohnya masuk kedai/pasar raya),
-        // anggap pengguna sudah meletak kenderaan dengan selamat dan reset pemasa berhenti lama.
         if (walkingDetectedStartMs > 0L && (now - walkingDetectedStartMs) >= 30_000L) {
             currentTripDistanceMeters = 0f
             currentTripPeakSpeedKmh = 0f
@@ -1069,19 +965,17 @@ class LocationTrackingService : Service(), SensorEventListener {
         val thresholdMinutes = secureStorage.getExtendedStopMinutes()
         val thresholdMs = (thresholdMinutes * 60_000L) + stopAlertExtraDelayMs
         val effectiveThresholdMinutes = (thresholdMs / 60_000L).toInt()
-        val driverPreWarnMs = (thresholdMs - 300_000L).coerceAtLeast(600_000L) // 5 minit sebelum had
+        val driverPreWarnMs = (thresholdMs - 300_000L).coerceAtLeast(600_000L)
 
         if (stationaryMs < driverPreWarnMs) return
 
-        // Semak sama ada lokasi semasa berada di dalam mana-mana Zon Selamat (Keluarga atau Peribadi)
-        val allZones = secureStorage.getFamilyPlaces() + secureStorage.getPrivatePlaces()
+        val allZones = secureStorage.getFamilyPlaces()
         val distBuf = FloatArray(1)
         val isInsideAnySafeZone = allZones.any { zone ->
             Location.distanceBetween(loc.latitude, loc.longitude, zone.latitude, zone.longitude, distBuf)
             distBuf[0] <= (zone.radiusMeters + 50f)
         }
         if (isInsideAnySafeZone) {
-            // Selamat berada dalam zon berdaftar -> reset perjalanan
             currentTripDistanceMeters = 0f
             currentTripPeakSpeedKmh = 0f
             sentStopWarningToDriver = false
@@ -1090,8 +984,6 @@ class LocationTrackingService : Service(), SensorEventListener {
             return
         }
 
-        // Peringatan awal kepada pemandu 5 minit sebelum amaran dihantar kepada keluarga
-        // Dilengkapi butang tindakan pantas "Singgah Sekejap (+30m)" terus pada notifikasi
         if (!sentStopWarningToDriver && stationaryMs in driverPreWarnMs until thresholdMs) {
             sentStopWarningToDriver = true
             val minsStopped = (stationaryMs / 60_000L).toInt()
@@ -1099,7 +991,6 @@ class LocationTrackingService : Service(), SensorEventListener {
             return
         }
 
-        // Hantar makluman tenang kepada keluarga selepas melebihi had masa berhenti
         if (!sentExtendedStopToFamily &&
             stationaryMs >= thresholdMs &&
             (now - lastExtendedStopAlertMs) >= 3_600_000L
@@ -1138,8 +1029,6 @@ class LocationTrackingService : Service(), SensorEventListener {
         val gForce = sqrt((x * x + y * y + z * z).toDouble()) / SensorManager.GRAVITY_EARTH
         val now = System.currentTimeMillis()
 
-        // Sandaran bangun (hanya digunakan jika kebenaran Activity Recognition tidak diberikan):
-        // Memerlukan tempoh bertenang 30s & gerakan berterusan sekurang-kurangnya 8 saat
         val isSleeping = currentProfile == PowerProfile.STATIONARY_NORMAL ||
                 currentProfile == PowerProfile.STATIONARY_LOW_BATTERY
         if (!isActivityRecognitionActive &&
@@ -1162,14 +1051,14 @@ class LocationTrackingService : Service(), SensorEventListener {
                 )
                 lastMovementTimeMs = now
                 val battery = BatteryHelper.getBatteryStatus(this)
-                evaluateProfileAndBattery(now, battery.level, battery.isCharging)
+                evaluatePowerProfile(now, battery.level, battery.isCharging)
             }
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
@@ -1198,17 +1087,9 @@ class LocationTrackingService : Service(), SensorEventListener {
             batteryLevel = battery.level,
             isCharging = battery.isCharging
         )
-        if (lastLoggedBatteryLevel == -1) {
-            lastBatteryLogTimeMs = now
-            lastLoggedBatteryLevel = battery.level
-            lastLoggedChargingState = battery.isCharging
-            AppBatteryLogHelper.logAppUsageCheckpoint(
-                context = this,
-                reason = "Servis Mula",
-                profileName = currentProfile.name,
-                phoneBatteryLevel = battery.level,
-                isCharging = battery.isCharging
-            )
+        if (!hasLoggedServiceStart) {
+            hasLoggedServiceStart = true
+            lastDriftFlushTimeMs = now
             AppDiagnosticLogHelper.logServiceLifecycle(
                 context = this,
                 eventTitle = "Servis Penjejakan GPS Dimulakan",
@@ -1297,14 +1178,6 @@ class LocationTrackingService : Service(), SensorEventListener {
         monitorJob?.cancel()
         teardownActivityRecognition()
         AppDiagnosticLogHelper.flushGpsDriftSummary(this)
-        val battery = BatteryHelper.getBatteryStatus(this)
-        AppBatteryLogHelper.logAppUsageCheckpoint(
-            context = this,
-            reason = "Servis Dihentikan",
-            profileName = currentProfile.name,
-            phoneBatteryLevel = battery.level,
-            isCharging = battery.isCharging
-        )
         AppDiagnosticLogHelper.logServiceLifecycle(
             context = this,
             eventTitle = "Servis Penjejakan GPS Dihentikan (onDestroy)",
@@ -1329,7 +1202,7 @@ class LocationTrackingService : Service(), SensorEventListener {
         private const val HEARTBEAT_NORMAL_MS = 300_000L            // Hantar status pegun setiap 5 minit
         private const val HEARTBEAT_LOW_BATTERY_MS = 600_000L       // Hantar status pegun setiap 10 minit (<20%)
         private const val ACTIVE_VIEWING_MAX_MS = 600_000L          // Had maksimum Active Viewing: 10 minit
-        private const val APP_BATTERY_LOG_INTERVAL_MS = 1_800_000L  // Rekod statistik tenaga app setiap 30 minit
+        private const val DRIFT_FLUSH_INTERVAL_MS = 1_800_000L      // Rekod ringkasan tapisan GPS setiap 30 minit
         private const val MIN_DISPLACEMENT_METERS = 25f             // Abaikan getaran GPS bawah 25 meter
         private const val MAX_GPS_ACCURACY_METERS = 35f             // Tapis bacaan GPS kurang tepat (> 35m)
         private const val MAX_FIX_AGE_MS = 30_000L                  // Abaikan bacaan GPS lama/basi (> 30s)

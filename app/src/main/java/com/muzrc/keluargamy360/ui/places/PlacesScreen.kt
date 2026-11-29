@@ -4,6 +4,7 @@ import android.location.Geocoder
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,9 +16,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Group
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PinDrop
 import androidx.compose.material.icons.filled.Place
@@ -37,6 +37,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.firebase.auth.FirebaseAuth
+import com.muzrc.keluargamy360.data.model.SafePlace
 import com.muzrc.keluargamy360.ui.map.MapViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -52,6 +53,7 @@ import org.maplibre.android.offline.OfflineManager
 import org.maplibre.android.offline.OfflineRegion
 import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 private fun parseCoordinatesText(raw: String): Pair<Double, Double>? {
@@ -74,9 +76,13 @@ fun PlacesScreen(viewModel: MapViewModel) {
     val coroutineScope = rememberCoroutineScope()
 
     var showAddDialog by remember { mutableStateOf(false) }
+    var editTargetPlace by remember { mutableStateOf<SafePlace?>(null) }
+    var editPlaceName by remember { mutableStateOf("") }
+    var editPlaceRadius by remember { mutableFloatStateOf(150f) }
+    var deleteTargetPlace by remember { mutableStateOf<SafePlace?>(null) }
+
     var placeName by remember { mutableStateOf("") }
     var radiusMeters by remember { mutableFloatStateOf(150f) }
-    var isPrivateZone by remember { mutableStateOf(false) }
     var offlineStatus by remember { mutableStateOf("Sedia untuk muat turun peta sekitar lokasi anda") }
     var isDownloadingOffline by remember { mutableStateOf(false) }
 
@@ -97,7 +103,6 @@ fun PlacesScreen(viewModel: MapViewModel) {
         locationSourceMode = 0
         placeName = ""
         radiusMeters = 150f
-        isPrivateZone = false
         val baseLat = myLocation?.latitude ?: 5.3473
         val baseLng = myLocation?.longitude ?: 115.7455
         selectedLat = baseLat
@@ -107,6 +112,72 @@ fun PlacesScreen(viewModel: MapViewModel) {
         coordInputText = String.format(Locale.US, "%.5f, %.5f", baseLat, baseLng)
         searchAddressQuery = ""
         showAddDialog = true
+    }
+
+    // Dialog Pengesahan Padam Zon
+    deleteTargetPlace?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTargetPlace = null },
+            title = { Text("Padam Zon Selamat?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Zon '${target.name}' (${target.radiusMeters.roundToInt()}m) akan dipadam daripada kumpulan keluarga.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteSafePlace(target)
+                        deleteTargetPlace = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Padam") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargetPlace = null }) { Text("Batal") }
+            }
+        )
+    }
+
+    // Dialog Sunting Nama & Jejari Zon
+    editTargetPlace?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editTargetPlace = null },
+            title = { Text("Sunting Zon Selamat", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = editPlaceName,
+                        onValueChange = { editPlaceName = it },
+                        label = { Text("Nama Zon") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Column {
+                        Text(
+                            "Jejari Zon: ${editPlaceRadius.roundToInt()} meter",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Slider(
+                            value = editPlaceRadius,
+                            onValueChange = { editPlaceRadius = it },
+                            valueRange = 100f..500f,
+                            steps = 7
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = editPlaceName.isNotBlank(),
+                    onClick = {
+                        viewModel.updateSafePlace(target, editPlaceName, editPlaceRadius)
+                        editTargetPlace = null
+                    }
+                ) { Text("Simpan") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editTargetPlace = null }) { Text("Batal") }
+            }
+        )
     }
 
     if (showAddDialog) {
@@ -120,7 +191,6 @@ fun PlacesScreen(viewModel: MapViewModel) {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // 4 Pilihan Cara Tetapkan Lokasi Zon
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         SegmentedButton(
                             selected = locationSourceMode == 0,
@@ -196,12 +266,15 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                     .clip(RoundedCornerShape(12.dp))
                                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
                             ) {
+                                val miniMapDisposed = remember { AtomicBoolean(false) }
                                 val miniMapView = remember {
                                     MapView(context).apply {
                                         getMapAsync { m ->
+                                            if (miniMapDisposed.get()) return@getMapAsync
                                             m.setStyle(
                                                 Style.Builder().fromUri("https://tiles.openfreemap.org/styles/liberty")
                                             ) {
+                                                if (miniMapDisposed.get()) return@setStyle
                                                 pickerMapLibre = m
                                                 m.moveCamera(
                                                     CameraUpdateFactory.newLatLngZoom(
@@ -226,26 +299,67 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                 }
 
                                 DisposableEffect(lifecycleOwner, miniMapView) {
+                                    var started = false
+                                    var resumed = false
+
+                                    fun destroyMiniMap() {
+                                        if (!miniMapDisposed.compareAndSet(false, true)) return
+                                        pickerMapLibre = null
+                                        if (resumed) {
+                                            miniMapView.onPause()
+                                            resumed = false
+                                        }
+                                        if (started) {
+                                            miniMapView.onStop()
+                                            started = false
+                                        }
+                                        miniMapView.onDestroy()
+                                    }
+
                                     val obs = LifecycleEventObserver { _, event ->
+                                        if (miniMapDisposed.get()) return@LifecycleEventObserver
                                         when (event) {
-                                            Lifecycle.Event.ON_START -> miniMapView.onStart()
-                                            Lifecycle.Event.ON_RESUME -> miniMapView.onResume()
-                                            Lifecycle.Event.ON_PAUSE -> miniMapView.onPause()
-                                            Lifecycle.Event.ON_STOP -> miniMapView.onStop()
-                                            Lifecycle.Event.ON_DESTROY -> miniMapView.onDestroy()
+                                            Lifecycle.Event.ON_START -> {
+                                                if (!started) {
+                                                    miniMapView.onStart()
+                                                    started = true
+                                                }
+                                            }
+                                            Lifecycle.Event.ON_RESUME -> {
+                                                if (!started) {
+                                                    miniMapView.onStart()
+                                                    started = true
+                                                }
+                                                if (!resumed) {
+                                                    miniMapView.onResume()
+                                                    resumed = true
+                                                }
+                                            }
+                                            Lifecycle.Event.ON_PAUSE -> {
+                                                if (resumed) {
+                                                    miniMapView.onPause()
+                                                    resumed = false
+                                                }
+                                            }
+                                            Lifecycle.Event.ON_STOP -> {
+                                                if (started) {
+                                                    miniMapView.onStop()
+                                                    started = false
+                                                }
+                                            }
+                                            Lifecycle.Event.ON_DESTROY -> destroyMiniMap()
                                             else -> Unit
                                         }
                                     }
                                     lifecycleOwner.lifecycle.addObserver(obs)
                                     onDispose {
-                                        pickerMapLibre = null
                                         lifecycleOwner.lifecycle.removeObserver(obs)
+                                        destroyMiniMap()
                                     }
                                 }
 
                                 AndroidView(factory = { miniMapView }, modifier = Modifier.fillMaxSize())
 
-                                // Penanda sasaran tetap di tengah peta mini
                                 Icon(
                                     imageVector = Icons.Default.Place,
                                     contentDescription = "Pin Sasaran",
@@ -263,7 +377,6 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                         .align(Alignment.Center)
                                 )
 
-                                // Butang fokus semula ke lokasi semasa pengguna
                                 myLocation?.let { me ->
                                     SmallFloatingActionButton(
                                         onClick = {
@@ -316,7 +429,7 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                     "Format diterima: 5.3473, 115.7455 (boleh terus salin dari Google Maps)"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (parsed != null) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (parsed != null) Color(0xFF4CAF50) else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         3 -> {
@@ -392,36 +505,6 @@ fun PlacesScreen(viewModel: MapViewModel) {
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = !isPrivateZone,
-                            onClick = { isPrivateZone = false },
-                            label = { Text("Keluarga") },
-                            leadingIcon = { Icon(Icons.Default.Group, null, Modifier.size(16.dp)) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilterChip(
-                            selected = isPrivateZone,
-                            onClick = { isPrivateZone = true },
-                            label = { Text("Peribadi") },
-                            leadingIcon = { Icon(Icons.Default.Lock, null, Modifier.size(16.dp)) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Text(
-                        text = if (isPrivateZone) {
-                            "Disimpan di telefon ini sahaja. Ahli lain tidak dapat melihat zon ini."
-                        } else {
-                            "Dikongsi dengan semua ahli dalam kumpulan keluarga."
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
                     Column {
                         Text("Jejari Zon: ${radiusMeters.roundToInt()} meter", style = MaterialTheme.typography.labelMedium)
                         Slider(
@@ -454,8 +537,7 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                 name = placeName,
                                 lat = finalCoords.first,
                                 lng = finalCoords.second,
-                                radiusMeters = radiusMeters,
-                                isPrivate = isPrivateZone
+                                radiusMeters = radiusMeters
                             )
                             placeName = ""
                             showAddDialog = false
@@ -559,30 +641,49 @@ fun PlacesScreen(viewModel: MapViewModel) {
                     )
                 }
             } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(uiState.safePlaces, key = { "${it.isPrivate}_${it.placeId}" }) { place ->
-                        Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 84.dp)
+                ) {
+                    items(uiState.safePlaces, key = { it.placeId }) { place ->
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    editTargetPlace = place
+                                    editPlaceName = place.name
+                                    editPlaceRadius = place.radiusMeters.coerceIn(100f, 500f)
+                                }
+                        ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(14.dp),
+                                    .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = if (place.isPrivate) Icons.Default.Lock else Icons.Default.Group,
+                                    imageVector = Icons.Default.Group,
                                     contentDescription = null,
-                                    tint = if (place.isPrivate) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                                    tint = MaterialTheme.colorScheme.primary
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(place.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                     Text(
-                                        text = "${if (place.isPrivate) "Peribadi (Telefon)" else "Kongsi Keluarga"} • ${place.radiusMeters.roundToInt()}m",
+                                        text = "Zon Keluarga • ${place.radiusMeters.roundToInt()}m",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                IconButton(onClick = { viewModel.deleteSafePlace(place) }) {
+                                IconButton(onClick = {
+                                    editTargetPlace = place
+                                    editPlaceName = place.name
+                                    editPlaceRadius = place.radiusMeters.coerceIn(100f, 500f)
+                                }) {
+                                    Icon(Icons.Default.Edit, "Sunting", tint = MaterialTheme.colorScheme.primary)
+                                }
+                                IconButton(onClick = { deleteTargetPlace = place }) {
                                     Icon(Icons.Default.Delete, "Padam", tint = MaterialTheme.colorScheme.error)
                                 }
                             }

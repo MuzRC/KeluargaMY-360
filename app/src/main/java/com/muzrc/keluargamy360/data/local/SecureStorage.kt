@@ -153,36 +153,19 @@ class SecureStorage(context: Context) {
 
     fun getFamilyPlaces(): List<SafePlace> = synchronized(cacheLock) {
         cachedFamilyPlaces?.let { return it }
-        val parsed = decodePlaces(prefs.getString(KEY_FAMILY_PLACES, null), isPrivate = false)
+        val parsed = decodePlaces(prefs.getString(KEY_FAMILY_PLACES, null))
         cachedFamilyPlaces = parsed
-        parsed
-    }
-
-    fun savePrivatePlaces(places: List<SafePlace>) {
-        synchronized(cacheLock) {
-            val normalized = places.map { it.copy(isPrivate = true) }
-            cachedPrivatePlaces = normalized
-            prefs.edit().putString(KEY_PRIVATE_PLACES, encodePlaces(normalized)).apply()
-        }
-    }
-
-    fun getPrivatePlaces(): List<SafePlace> = synchronized(cacheLock) {
-        cachedPrivatePlaces?.let { return it }
-        val parsed = decodePlaces(prefs.getString(KEY_PRIVATE_PLACES, null), isPrivate = true)
-        cachedPrivatePlaces = parsed
         parsed
     }
 
     fun clearSession() {
         synchronized(cacheLock) {
-            val savedPrivate = prefs.getString(KEY_PRIVATE_PLACES, null)
             val savedAutoStart = prefs.getBoolean(KEY_AUTO_START_CONFIGURED, false)
             val savedNicknames = prefs.getString(KEY_MEMBER_NICKNAMES, null)
 
             prefs.edit().apply {
                 clear()
                 putBoolean(KEY_AUTO_START_CONFIGURED, savedAutoStart)
-                if (savedPrivate != null) putString(KEY_PRIVATE_PLACES, savedPrivate)
                 if (savedNicknames != null) putString(KEY_MEMBER_NICKNAMES, savedNicknames)
                 apply()
             }
@@ -210,7 +193,7 @@ class SecureStorage(context: Context) {
         return array.toString()
     }
 
-    private fun decodePlaces(raw: String?, isPrivate: Boolean): List<SafePlace> {
+    private fun decodePlaces(raw: String?): List<SafePlace> {
         if (raw.isNullOrBlank()) return emptyList()
         return try {
             val array = JSONArray(raw)
@@ -223,7 +206,7 @@ class SecureStorage(context: Context) {
                     longitude = obj.optDouble("longitude", 0.0),
                     radiusMeters = obj.optDouble("radiusMeters", 150.0).toFloat(),
                     createdBy = obj.optString("createdBy", ""),
-                    isPrivate = isPrivate
+                    isPrivate = false
                 )
             }
         } catch (_: Exception) {
@@ -244,7 +227,6 @@ class SecureStorage(context: Context) {
         private const val KEY_EXTENDED_STOP_MINUTES = "extended_stop_minutes"
         private const val KEY_CACHED_USER_NAME = "cached_user_display_name"
         private const val KEY_FAMILY_PLACES = "family_safe_places"
-        private const val KEY_PRIVATE_PLACES = "private_safe_places"
         private const val KEY_MEMBER_NICKNAMES = "member_custom_nicknames"
 
         private val UNLOADED = Any()
@@ -258,7 +240,6 @@ class SecureStorage(context: Context) {
         private var cachedFamilyMasterKey: Any? = UNLOADED
         private var cachedUserName: Any? = UNLOADED
         private var cachedFamilyPlaces: List<SafePlace>? = null
-        private var cachedPrivatePlaces: List<SafePlace>? = null
         private var cachedNicknames: Map<String, String>? = null
 
         private fun getOrCreatePrefs(appContext: Context): SharedPreferences {

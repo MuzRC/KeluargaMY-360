@@ -1,11 +1,10 @@
 package com.muzrc.keluargamy360.ui.navigation
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.app.Activity
-import android.location.Location
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
@@ -35,22 +34,15 @@ import com.muzrc.keluargamy360.BuildConfig
 import com.muzrc.keluargamy360.data.model.DecryptedMemberLocation
 import com.muzrc.keluargamy360.ui.map.MapScreen
 import com.muzrc.keluargamy360.ui.map.MapViewModel
-import com.muzrc.keluargamy360.ui.map.MemberCard
 import com.muzrc.keluargamy360.ui.places.PlacesScreen
 import com.muzrc.keluargamy360.util.ApkDownloadState
 import com.muzrc.keluargamy360.util.ApkUpdateInstaller
-import com.muzrc.keluargamy360.util.AppBatteryLogHelper
 import com.muzrc.keluargamy360.util.AppDiagnosticLogHelper
+import com.muzrc.keluargamy360.util.AppUpdateHelper
+import com.muzrc.keluargamy360.util.AppUpdateResult
 import com.muzrc.keluargamy360.util.DiagnosticCategory
 import com.muzrc.keluargamy360.util.NotificationSoundHelper
 import com.muzrc.keluargamy360.util.OfflineRouteQueueHelper
-import com.muzrc.keluargamy360.util.AppUpdateHelper
-import com.muzrc.keluargamy360.util.AppUpdateResult
-import com.muzrc.keluargamy360.util.BatteryHelper
-import com.muzrc.keluargamy360.util.DeviceRingerHelper
-import com.muzrc.keluargamy360.util.PrivateZoneLogHelper
-import com.muzrc.keluargamy360.util.RoadDistanceHelper
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -63,22 +55,19 @@ fun MainDashboardScreen(
     mapViewModel: MapViewModel,
     onSignOut: () -> Unit
 ) {
-    var selectedTab by remember { mutableIntStateOf(2) }
+    // 4 Tab: 0 = Peta (Utama), 1 = Zon, 2 = Aktiviti, 3 = Tetapan
+    var selectedTab by remember { mutableIntStateOf(0) }
     val uiState by mapViewModel.uiState.collectAsState()
     val apkDownloadState by ApkUpdateInstaller.downloadState.collectAsState()
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    val myLocation = remember(uiState.members, mapViewModel.currentUserId) {
-        uiState.members.find { it.uid == mapViewModel.currentUserId }
-    }
-
-    var actionTargetMember by remember { mutableStateOf<DecryptedMemberLocation?>(null) }
     var nicknameTargetMember by remember { mutableStateOf<DecryptedMemberLocation?>(null) }
     var nicknameInput by remember { mutableStateOf("") }
     var showEditNameDialog by remember { mutableStateOf(false) }
     var showLeaveFamilyDialog by remember { mutableStateOf(false) }
-    var showClearPrivateLogDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    var showClearDiagDialog by remember { mutableStateOf(false) }
     var newDisplayName by remember { mutableStateOf("") }
 
     // Status semakan kemas kini & pemasangan dalam aplikasi
@@ -86,13 +75,9 @@ fun MainDashboardScreen(
     var availableUpdate by remember { mutableStateOf<AppUpdateResult.UpdateAvailable?>(null) }
     var showInstallPermDialog by remember { mutableStateOf(false) }
 
-    // Penapis tab Selamat: 0 = Keluarga, 1 = Zon (.txt), 2 = Bateri, 3 = Diagnostik & Perjalanan
-    var safetyLogMode by remember { mutableIntStateOf(0) }
+    // Penapis & Data Aktiviti / Diagnostik
     var familyZoneOnlyFilter by remember { mutableStateOf(false) }
     var diagCategoryFilter by remember { mutableStateOf<DiagnosticCategory?>(null) }
-    var privateLogs by remember { mutableStateOf(PrivateZoneLogHelper.readLogs(context)) }
-    var appBatteryLogs by remember { mutableStateOf(AppBatteryLogHelper.readLogs(context)) }
-    var batterySinceCharge by remember { mutableStateOf(AppBatteryLogHelper.getUsageSinceLastCharge(context)) }
     var diagnosticLogs by remember { mutableStateOf(AppDiagnosticLogHelper.readLogs(context, null)) }
     var todayTripSummary by remember { mutableStateOf(AppDiagnosticLogHelper.getTodayTripSummary(context)) }
     var offlineQueueCount by remember { mutableIntStateOf(OfflineRouteQueueHelper.peekAll(context).size) }
@@ -147,21 +132,14 @@ fun MainDashboardScreen(
         }
     }
 
-    LaunchedEffect(selectedTab, safetyLogMode, diagCategoryFilter) {
-        if (selectedTab == 3) {
-            when (safetyLogMode) {
-                1 -> privateLogs = PrivateZoneLogHelper.readLogs(context)
-                2 -> {
-                    appBatteryLogs = AppBatteryLogHelper.readLogs(context)
-                    batterySinceCharge = AppBatteryLogHelper.getUsageSinceLastCharge(context)
-                }
-                3 -> {
-                    AppDiagnosticLogHelper.flushGpsDriftSummary(context)
-                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
-                    todayTripSummary = AppDiagnosticLogHelper.getTodayTripSummary(context)
-                    offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
-                }
-            }
+    LaunchedEffect(selectedTab, showDiagnosticsDialog, diagCategoryFilter) {
+        if (selectedTab == 2) {
+            todayTripSummary = AppDiagnosticLogHelper.getTodayTripSummary(context)
+        }
+        if (selectedTab == 3 || showDiagnosticsDialog) {
+            AppDiagnosticLogHelper.flushGpsDriftSummary(context)
+            diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
+            offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
         }
     }
 
@@ -190,7 +168,7 @@ fun MainDashboardScreen(
         )
     }
 
-    // Dialog Kemas Kini Baharu Tersedia (Muat Turun Dalam App + Bar Kemajuan + Pasang Terus)
+    // Dialog Kemas Kini Baharu Tersedia
     availableUpdate?.let { update ->
         val isDownloading = apkDownloadState is ApkDownloadState.Downloading
         val readyState = apkDownloadState as? ApkDownloadState.ReadyToInstall
@@ -277,7 +255,7 @@ fun MainDashboardScreen(
                             Text(
                                 text = "Muat turun selesai! Tekan 'Pasang Sekarang' jika tetingkap pemasangan tidak muncul.",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF2E7D32),
+                                color = Color(0xFF4CAF50),
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -349,130 +327,179 @@ fun MainDashboardScreen(
         )
     }
 
-    // Dialog Tindakan Pantas untuk Ahli (Navigasi Waze/Maps, Laluan 7 Hari, Deringkan, Buang Ahli)
-    actionTargetMember?.let { member ->
-        val isOwner = uiState.familyGroup?.ownerId == mapViewModel.currentUserId
-        val isNotMe = member.uid != mapViewModel.currentUserId
-        var roadEst by remember(member.uid, myLocation?.latitude, myLocation?.longitude, member.latitude, member.longitude) {
-            mutableStateOf(
-                if (!isNotMe || myLocation == null) null
-                else RoadDistanceHelper.computeStraightLine(
-                    myLocation.latitude,
-                    myLocation.longitude,
-                    member.latitude,
-                    member.longitude
-                )
-            )
-        }
-        LaunchedEffect(member.uid, myLocation?.latitude, myLocation?.longitude, member.latitude, member.longitude) {
-            if (isNotMe && myLocation != null) {
-                roadEst = RoadDistanceHelper.getRoadEstimate(
-                    myLocation.latitude,
-                    myLocation.longitude,
-                    member.latitude,
-                    member.longitude
-                )
-            }
-        }
-        val distanceText = roadEst?.formatCompact()
-
+    // Dialog Log Diagnostik Sistem (dipindahkan ke Tetapan)
+    if (showDiagnosticsDialog) {
         AlertDialog(
-            onDismissRequest = { actionTargetMember = null },
+            onDismissRequest = { showDiagnosticsDialog = false },
             title = {
-                Column {
-                    Text(member.name, fontWeight = FontWeight.Bold)
-                    if (distanceText != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Log Diagnostik Sistem", fontWeight = FontWeight.Bold)
                         Text(
-                            text = distanceText,
-                            style = MaterialTheme.typography.labelMedium,
+                            "Rangkaian: ${AppDiagnosticLogHelper.detectNetworkMode(context)} • Barisan: $offlineQueueCount",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(member.addressText, style = MaterialTheme.typography.bodySmall)
-
-                    if (isNotMe) {
-                        Button(
-                            onClick = {
-                                actionTargetMember = null
-                                val uri = Uri.parse(
-                                    "geo:${member.latitude},${member.longitude}?q=${member.latitude},${member.longitude}(${Uri.encode(member.name)})"
-                                )
-                                val navIntent = Intent(Intent.ACTION_VIEW, uri)
-                                try {
-                                    context.startActivity(Intent.createChooser(navIntent, "Pandu ke ${member.name}"))
-                                } catch (_: Exception) {
-                                    Toast.makeText(context, "Tiada aplikasi peta/navigasi dijumpai.", Toast.LENGTH_SHORT).show()
+                Column(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        IconButton(onClick = {
+                            AppDiagnosticLogHelper.flushGpsDriftSummary(context)
+                            diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
+                            offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
+                            Toast.makeText(context, "Log disegar semula.", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Segar semula")
+                        }
+                        IconButton(onClick = {
+                            AppDiagnosticLogHelper.exportToDownloads(context)
+                                .onSuccess { fileName ->
+                                    Toast.makeText(context, "Disimpan ke Downloads/$fileName", Toast.LENGTH_LONG).show()
                                 }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Default.Navigation, null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Pandu ke Lokasi (Waze / Maps)", fontWeight = FontWeight.Bold)
+                                .onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Gagal eksport.", Toast.LENGTH_SHORT).show()
+                                }
+                        }) {
+                            Icon(Icons.Default.Download, contentDescription = "Eksport .txt", tint = MaterialTheme.colorScheme.primary)
+                        }
+                        if (diagnosticLogs.isNotEmpty()) {
+                            IconButton(onClick = { showClearDiagDialog = true }) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Padam Log", tint = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
 
-                    FilledTonalButton(
-                        onClick = {
-                            actionTargetMember = null
-                            nicknameTargetMember = member
-                            nicknameInput = uiState.memberNicknames[member.uid] ?: member.name
-                        },
-                        modifier = Modifier.fillMaxWidth()
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
                     ) {
-                        Icon(Icons.Default.Edit, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Ubah Nama Panggilan (Telefon Ini)")
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
-                            actionTargetMember = null
-                            mapViewModel.load24HourRoute(member, 0)
-                            selectedTab = 2
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.Timeline, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Lihat Sejarah Laluan (7 Hari)")
-                    }
-
-                    if (isNotMe) {
-                        FilledTonalButton(
-                            onClick = {
-                                actionTargetMember = null
-                                mapViewModel.ringMemberDevice(member)
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Default.NotificationsActive, null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Deringkan Telefon (Walaupun Senyap)")
+                        item {
+                            FilterChip(
+                                selected = diagCategoryFilter == null,
+                                onClick = {
+                                    diagCategoryFilter = null
+                                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, null)
+                                },
+                                label = { Text("Semua", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                        items(DiagnosticCategory.entries) { cat ->
+                            FilterChip(
+                                selected = diagCategoryFilter == cat,
+                                onClick = {
+                                    diagCategoryFilter = cat
+                                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, cat)
+                                },
+                                label = { Text(cat.label, style = MaterialTheme.typography.labelSmall) }
+                            )
                         }
                     }
 
-                    if (isOwner && isNotMe) {
-                        OutlinedButton(
-                            onClick = {
-                                actionTargetMember = null
-                                mapViewModel.removeMember(member)
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                    if (diagnosticLogs.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(160.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.PersonRemove, null, tint = MaterialTheme.colorScheme.error)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Keluarkan dari Keluarga", color = MaterialTheme.colorScheme.error)
+                            Text(
+                                "Belum ada rekod diagnostik dalam kategori ini.",
+                                textAlign = TextAlign.Center,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(diagnosticLogs) { item ->
+                                val catIcon = when (item.category) {
+                                    DiagnosticCategory.SYNC -> Icons.Default.SyncProblem
+                                    DiagnosticCategory.SERVIS -> Icons.Default.HealthAndSafety
+                                    DiagnosticCategory.GPS -> Icons.Default.GpsFixed
+                                    DiagnosticCategory.TRIP -> Icons.Default.DirectionsCar
+                                }
+                                // Warna terang dengan kontras tinggi untuk mod gelap & cerah
+                                val catColor = when (item.category) {
+                                    DiagnosticCategory.SYNC -> Color(0xFFFFB74D)
+                                    DiagnosticCategory.SERVIS -> Color(0xFF64B5F6)
+                                    DiagnosticCategory.GPS -> Color(0xFFCE93D8)
+                                    DiagnosticCategory.TRIP -> Color(0xFF81C784)
+                                }
+                                Card(
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Icon(catIcon, null, tint = catColor, modifier = Modifier.size(18.dp).padding(top = 2.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "[${item.category.tag}] ${item.title}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            if (item.detail.isNotBlank()) {
+                                                Text(
+                                                    item.detail,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(top = 2.dp)
+                                                )
+                                            }
+                                            if (item.timestampText.isNotBlank()) {
+                                                Text(
+                                                    item.timestampText,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = catColor,
+                                                    modifier = Modifier.padding(top = 3.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { actionTargetMember = null }) { Text("Tutup") }
+                TextButton(onClick = { showDiagnosticsDialog = false }) { Text("Tutup") }
+            }
+        )
+    }
+
+    if (showClearDiagDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDiagDialog = false },
+            title = { Text("Padam Semua Log Diagnostik?") },
+            text = { Text("Fail log_diagnostik_app.txt dalam telefon anda akan dikosongkan sepenuhnya.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        AppDiagnosticLogHelper.clearLogs(context)
+                        diagnosticLogs = emptyList()
+                        showClearDiagDialog = false
+                        Toast.makeText(context, "Log diagnostik dikosongkan.", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Padam") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDiagDialog = false }) { Text("Batal") }
             }
         )
     }
@@ -564,60 +591,14 @@ fun MainDashboardScreen(
         )
     }
 
-    if (showClearPrivateLogDialog) {
-        val clearTitle = when (safetyLogMode) {
-            2 -> "Padam Semua Log Bateri App?"
-            3 -> "Padam Semua Log Diagnostik?"
-            else -> "Padam Semua Log Peribadi?"
-        }
-        val clearDesc = when (safetyLogMode) {
-            2 -> "Fail log_bateri_app.txt dalam telefon anda akan dikosongkan sepenuhnya."
-            3 -> "Fail log_diagnostik_app.txt dalam telefon anda akan dikosongkan sepenuhnya."
-            else -> "Fail log_zon_peribadi.txt dalam telefon anda akan dikosongkan sepenuhnya."
-        }
-        AlertDialog(
-            onDismissRequest = { showClearPrivateLogDialog = false },
-            title = { Text(clearTitle) },
-            text = { Text(clearDesc) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        when (safetyLogMode) {
-                            2 -> {
-                                AppBatteryLogHelper.clearLogs(context)
-                                appBatteryLogs = emptyList()
-                                Toast.makeText(context, "Log bateri app dikosongkan.", Toast.LENGTH_SHORT).show()
-                            }
-                            3 -> {
-                                AppDiagnosticLogHelper.clearLogs(context)
-                                diagnosticLogs = emptyList()
-                                Toast.makeText(context, "Log diagnostik dikosongkan.", Toast.LENGTH_SHORT).show()
-                            }
-                            else -> {
-                                PrivateZoneLogHelper.clearLogs(context)
-                                privateLogs = emptyList()
-                                Toast.makeText(context, "Log zon peribadi dikosongkan.", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                        showClearPrivateLogDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                ) { Text("Padam") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearPrivateLogDialog = false }) { Text("Batal") }
-            }
-        )
-    }
-
     Scaffold(
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.People, contentDescription = "Ahli") },
-                    label = { Text("Ahli") }
+                    icon = { Icon(Icons.Default.Explore, contentDescription = "Peta") },
+                    label = { Text("Peta", fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -628,18 +609,12 @@ fun MainDashboardScreen(
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Explore, contentDescription = "Peta") },
-                    label = { Text("Peta", fontWeight = FontWeight.Bold) }
+                    icon = { Icon(Icons.Default.CheckCircle, contentDescription = "Aktiviti") },
+                    label = { Text("Aktiviti") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    icon = { Icon(Icons.Default.CheckCircle, contentDescription = "Selamat") },
-                    label = { Text("Selamat") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 4,
-                    onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Tetapan") },
                     label = { Text("Tetapan") }
                 )
@@ -648,694 +623,165 @@ fun MainDashboardScreen(
     ) { innerPadding ->
         Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             when (selectedTab) {
-                0 -> {
-                    Scaffold(
-                        topBar = {
-                            TopAppBar(
-                                title = {
-                                    Column {
-                                        Text("Senarai Ahli Keluarga", fontWeight = FontWeight.Bold)
-                                        Text(
-                                            "Tekan kad ahli untuk navigasi, laluan 24j & deringan",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    ) { pad ->
-                        LazyColumn(
-                            contentPadding = PaddingValues(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxSize().padding(pad)
-                        ) {
-                            items(uiState.members, key = { it.uid }) { member ->
-                                MemberCard(
-                                    member = member,
-                                    isSelected = member.uid == uiState.selectedMember?.uid,
-                                    myLocation = myLocation,
-                                    onClick = { actionTargetMember = member }
-                                )
-                            }
-                        }
-                    }
-                }
-                1 -> PlacesScreen(viewModel = mapViewModel)
-                2 -> MapScreen(
+                0 -> MapScreen(
                     viewModel = mapViewModel,
                     onNavigateToPlaces = { selectedTab = 1 },
                     onSignOut = onSignOut
                 )
-                3 -> {
-                    // Tab Kanan 1: Daftar Masuk Selamat & 3 Sumber Log Terasing
+                1 -> PlacesScreen(viewModel = mapViewModel)
+                2 -> {
+                    // Tab Aktiviti: Butang Padat 'Saya Selamat', Ringkasan Perjalanan Hari Ini, & Log Aktiviti Keluarga
+                    val displayedFamilyLogs = remember(uiState.activityLogs, familyZoneOnlyFilter) {
+                        if (familyZoneOnlyFilter) {
+                            uiState.activityLogs.filter { it.type == "GEOFENCE" }
+                        } else {
+                            uiState.activityLogs
+                        }
+                    }
+
                     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                        Button(
+                            onClick = { mapViewModel.sendSafeCheckIn() },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Icon(Icons.Default.CheckCircle, null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Hantar Status 'Saya Selamat'", fontWeight = FontWeight.Bold)
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+
+                        // Kad Ringkasan Perjalanan Hari Ini (susunan kemas tanpa teks berlaga)
                         Card(
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text("Daftar Masuk Keselamatan", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Column(modifier = Modifier.padding(14.dp)) {
                                 Text(
-                                    "Maklumkan semua ahli keluarga bahawa anda selamat di lokasi semasa.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.padding(vertical = 8.dp)
+                                    "Perjalanan & Jarak Hari Ini",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
-                                Button(
-                                    onClick = { mapViewModel.sendSafeCheckIn() },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                Text(
+                                    "${todayTripSummary.tripCount}x perjalanan • ${todayTripSummary.movingSeconds / 60L} min bergerak",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Icon(Icons.Default.CheckCircle, null)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("Hantar Status 'Saya Selamat'", fontWeight = FontWeight.Bold)
+                                    Column {
+                                        Text("Jumlah Jarak", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            String.format(Locale.US, "%.2f km", todayTripSummary.distanceKm),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text("Kelajuan Maksimum", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            "${todayTripSummary.maxSpeedKmh.roundToInt()} km/j",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
                         }
 
                         Spacer(Modifier.height(12.dp))
 
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            SegmentedButton(
-                                selected = safetyLogMode == 0,
-                                onClick = { safetyLogMode = 0 },
-                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 4),
-                                icon = {}
-                            ) {
-                                Text("Keluarga", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            }
-                            SegmentedButton(
-                                selected = safetyLogMode == 1,
-                                onClick = {
-                                    safetyLogMode = 1
-                                    privateLogs = PrivateZoneLogHelper.readLogs(context)
-                                },
-                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 4),
-                                icon = {}
-                            ) {
-                                Text("Zon", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            }
-                            SegmentedButton(
-                                selected = safetyLogMode == 2,
-                                onClick = {
-                                    safetyLogMode = 2
-                                    appBatteryLogs = AppBatteryLogHelper.readLogs(context)
-                                    batterySinceCharge = AppBatteryLogHelper.getUsageSinceLastCharge(context)
-                                },
-                                shape = SegmentedButtonDefaults.itemShape(index = 2, count = 4),
-                                icon = {}
-                            ) {
-                                Text("Bateri", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            }
-                            SegmentedButton(
-                                selected = safetyLogMode == 3,
-                                onClick = {
-                                    safetyLogMode = 3
-                                    AppDiagnosticLogHelper.flushGpsDriftSummary(context)
-                                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
-                                    todayTripSummary = AppDiagnosticLogHelper.getTodayTripSummary(context)
-                                    offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
-                                },
-                                shape = SegmentedButtonDefaults.itemShape(index = 3, count = 4),
-                                icon = {}
-                            ) {
-                                Text("Sistem", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (familyZoneOnlyFilter) "Sejarah Zon Keluarga" else "Log Aktiviti Keluarga",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = familyZoneOnlyFilter,
+                                onClick = { familyZoneOnlyFilter = !familyZoneOnlyFilter },
+                                label = { Text("Zon Sahaja", style = MaterialTheme.typography.labelSmall) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Place,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            )
                         }
 
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(6.dp))
 
-                        when (safetyLogMode) {
-                            0 -> {
-                                val displayedFamilyLogs = remember(uiState.activityLogs, familyZoneOnlyFilter) {
+                        if (displayedFamilyLogs.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
                                     if (familyZoneOnlyFilter) {
-                                        uiState.activityLogs.filter { it.type == "GEOFENCE" }
+                                        "Belum ada rekod masuk atau keluar zon selamat keluarga."
                                     } else {
-                                        uiState.activityLogs
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = if (familyZoneOnlyFilter) "Sejarah Zon Selamat Keluarga" else "Log Aktiviti Keluarga",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    FilterChip(
-                                        selected = familyZoneOnlyFilter,
-                                        onClick = { familyZoneOnlyFilter = !familyZoneOnlyFilter },
-                                        label = { Text("Zon Sahaja", style = MaterialTheme.typography.labelSmall) },
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Default.Place,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                        }
-                                    )
-                                }
-                                Spacer(Modifier.height(6.dp))
-
-                                if (displayedFamilyLogs.isEmpty()) {
-                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            if (familyZoneOnlyFilter) {
-                                                "Belum ada rekod masuk atau keluar zon selamat keluarga."
-                                            } else {
-                                                "Belum ada rekod aktiviti keluarga hari ini."
-                                            },
-                                            textAlign = TextAlign.Center,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                } else {
-                                    val formatter = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale("ms", "MY")) }
-                                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-                                        items(displayedFamilyLogs, key = { it.id }) { log ->
-                                            val isZoneEnter = log.type == "GEOFENCE" && (
-                                                log.message.startsWith("[MASUK]") || log.message.contains("telah tiba")
-                                            )
-                                            val isZoneExit = log.type == "GEOFENCE" && (
-                                                log.message.startsWith("[KELUAR]") || log.message.contains("telah keluar")
-                                            )
-                                            val icon = when {
-                                                isZoneEnter -> Icons.Default.Login
-                                                isZoneExit -> Icons.Default.Logout
-                                                log.type == "SOS" -> Icons.Default.Warning
-                                                log.type == "CHECKIN" -> Icons.Default.CheckCircle
-                                                log.type == "BATTERY" -> Icons.Default.BatteryAlert
-                                                log.type == "SPEED" -> Icons.Default.Speed
-                                                log.type == "GEOFENCE" -> Icons.Default.Place
-                                                log.type == "STOP_ALERT" -> Icons.Default.PauseCircleOutline
-                                                log.type == "RING" -> Icons.Default.NotificationsActive
-                                                else -> Icons.Default.Info
-                                            }
-                                            val iconTint = when {
-                                                isZoneEnter -> Color(0xFF2E7D32)
-                                                isZoneExit -> Color(0xFFE65100)
-                                                log.type == "SOS" -> Color.Red
-                                                else -> MaterialTheme.colorScheme.primary
-                                            }
-                                            Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                                                Row(
-                                                    modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Icon(icon, null, tint = iconTint)
-                                                    Spacer(Modifier.width(12.dp))
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(log.message, style = MaterialTheme.typography.bodyMedium)
-                                                        Text(
-                                                            formatter.format(Date(log.timestamp)),
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                        "Belum ada rekod aktiviti keluarga hari ini."
+                                    },
+                                    textAlign = TextAlign.Center,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                            1 -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Log Zon Peribadi (.txt)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                        Text(
-                                            "Disimpan dalam telefon sahaja (100% rahsia)",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color(0xFF2E7D32)
-                                        )
+                        } else {
+                            val formatter = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale("ms", "MY")) }
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+                                items(displayedFamilyLogs, key = { it.id }) { log ->
+                                    val isZoneEnter = log.type == "GEOFENCE" && (
+                                        log.message.startsWith("[MASUK]") || log.message.contains("telah tiba")
+                                    )
+                                    val isZoneExit = log.type == "GEOFENCE" && (
+                                        log.message.startsWith("[KELUAR]") || log.message.contains("telah keluar")
+                                    )
+                                    val icon = when {
+                                        isZoneEnter -> Icons.Default.Login
+                                        isZoneExit -> Icons.Default.Logout
+                                        log.type == "SOS" -> Icons.Default.Warning
+                                        log.type == "CHECKIN" -> Icons.Default.CheckCircle
+                                        log.type == "BATTERY" -> Icons.Default.BatteryAlert
+                                        log.type == "SPEED" -> Icons.Default.Speed
+                                        log.type == "GEOFENCE" -> Icons.Default.Place
+                                        log.type == "STOP_ALERT" -> Icons.Default.PauseCircleOutline
+                                        log.type == "RING" -> Icons.Default.NotificationsActive
+                                        else -> Icons.Default.Info
                                     }
-                                    Row {
-                                        IconButton(onClick = {
-                                            privateLogs = PrivateZoneLogHelper.readLogs(context)
-                                            Toast.makeText(context, "Log disegar semula.", Toast.LENGTH_SHORT).show()
-                                        }) {
-                                            Icon(Icons.Default.Refresh, contentDescription = "Segar semula")
-                                        }
-                                        IconButton(onClick = {
-                                            PrivateZoneLogHelper.exportToDownloads(context)
-                                                .onSuccess { fileName ->
-                                                    Toast.makeText(context, "Disimpan ke Downloads/$fileName", Toast.LENGTH_LONG).show()
-                                                }
-                                                .onFailure { err ->
-                                                    Toast.makeText(context, err.message ?: "Gagal eksport.", Toast.LENGTH_SHORT).show()
-                                                }
-                                        }) {
-                                            Icon(Icons.Default.Download, contentDescription = "Eksport .txt", tint = MaterialTheme.colorScheme.primary)
-                                        }
-                                        if (privateLogs.isNotEmpty()) {
-                                            IconButton(onClick = { showClearPrivateLogDialog = true }) {
-                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Padam Log", tint = MaterialTheme.colorScheme.error)
-                                            }
-                                        }
+                                    val iconTint = when {
+                                        isZoneEnter -> Color(0xFF4CAF50)
+                                        isZoneExit -> Color(0xFFFF9800)
+                                        log.type == "SOS" -> Color.Red
+                                        else -> MaterialTheme.colorScheme.primary
                                     }
-                                }
-
-                                Spacer(Modifier.height(6.dp))
-
-                                if (privateLogs.isEmpty()) {
-                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            "Belum ada rekod masuk/keluar zon peribadi dalam log_zon_peribadi.txt.",
-                                            textAlign = TextAlign.Center,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                } else {
-                                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-                                        items(privateLogs) { item ->
-                                            val isEnter = item.message.startsWith("[MASUK]")
-                                            Card(
-                                                shape = RoundedCornerShape(12.dp),
-                                                colors = CardDefaults.cardColors(
-                                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                                ),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Icon(
-                                                        imageVector = if (isEnter) Icons.Default.Login else Icons.Default.Logout,
-                                                        contentDescription = null,
-                                                        tint = if (isEnter) Color(0xFF2E7D32) else Color(0xFFE65100)
-                                                    )
-                                                    Spacer(Modifier.width(12.dp))
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(item.message, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                                        if (item.timestampText.isNotBlank()) {
-                                                            Text(
-                                                                item.timestampText,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            2 -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Log Bateri App (.txt)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                        Text(
-                                            "Ditapis khas untuk CPU, GPS & data app ini sahaja",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                    Row {
-                                        IconButton(onClick = {
-                                            val bat = BatteryHelper.getBatteryStatus(context)
-                                            AppBatteryLogHelper.logAppUsageCheckpoint(
-                                                context = context,
-                                                reason = "Semakan Manual",
-                                                profileName = if (uiState.isTrackingEnabled) "AKTIF" else "DIMATIKAN",
-                                                phoneBatteryLevel = bat.level,
-                                                isCharging = bat.isCharging
-                                            )
-                                            appBatteryLogs = AppBatteryLogHelper.readLogs(context)
-                                            batterySinceCharge = AppBatteryLogHelper.getUsageSinceLastCharge(context)
-                                            Toast.makeText(context, "Rekod bateri app disimpan!", Toast.LENGTH_SHORT).show()
-                                        }) {
-                                            Icon(Icons.Default.AddCircleOutline, contentDescription = "Rekod Sekarang", tint = MaterialTheme.colorScheme.primary)
-                                        }
-                                        IconButton(onClick = {
-                                            appBatteryLogs = AppBatteryLogHelper.readLogs(context)
-                                            batterySinceCharge = AppBatteryLogHelper.getUsageSinceLastCharge(context)
-                                            Toast.makeText(context, "Log bateri disegar semula.", Toast.LENGTH_SHORT).show()
-                                        }) {
-                                            Icon(Icons.Default.Refresh, contentDescription = "Segar semula")
-                                        }
-                                        IconButton(onClick = {
-                                            AppBatteryLogHelper.exportToDownloads(context)
-                                                .onSuccess { fileName ->
-                                                    Toast.makeText(context, "Disimpan ke Downloads/$fileName", Toast.LENGTH_LONG).show()
-                                                }
-                                                .onFailure { err ->
-                                                    Toast.makeText(context, err.message ?: "Gagal eksport.", Toast.LENGTH_SHORT).show()
-                                                }
-                                        }) {
-                                            Icon(Icons.Default.Download, contentDescription = "Eksport .txt", tint = MaterialTheme.colorScheme.primary)
-                                        }
-                                        if (appBatteryLogs.isNotEmpty()) {
-                                            IconButton(onClick = { showClearPrivateLogDialog = true }) {
-                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Padam Log", tint = MaterialTheme.colorScheme.error)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                Spacer(Modifier.height(6.dp))
-
-                                val sinceFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale("ms", "MY")) }
-                                Card(
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
+                                    Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.padding(12.dp).fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                "Jumlah Sejak Kali Terakhir Dicas",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                                            )
-                                            Text(
-                                                if (batterySinceCharge.isCurrentlyCharging) {
-                                                    "Sedang Dicas (${batterySinceCharge.currentBatteryPercent}%)"
-                                                } else {
-                                                    "Sejak ${sinceFmt.format(Date(batterySinceCharge.sinceTimestampMs))}"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-
-                                        Spacer(Modifier.height(8.dp))
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
+                                            Icon(icon, null, tint = iconTint)
+                                            Spacer(Modifier.width(12.dp))
                                             Column(modifier = Modifier.weight(1f)) {
+                                                Text(log.message, style = MaterialTheme.typography.bodyMedium)
                                                 Text(
-                                                    "Digunakan App Ini",
+                                                    formatter.format(Date(log.timestamp)),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
-                                                val pctText = batterySinceCharge.appUsedPercentEstimate?.let {
-                                                    String.format(Locale.US, " (~%.2f%%)", it)
-                                                } ?: ""
-                                                Text(
-                                                    String.format(Locale.US, "~%.2f mAh%s", batterySinceCharge.appUsedMah, pctText),
-                                                    style = MaterialTheme.typography.titleMedium,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                            }
-
-                                            Column(horizontalAlignment = Alignment.End) {
-                                                Text(
-                                                    "Bateri Telefon Turun",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                                Text(
-                                                    if (batterySinceCharge.isCurrentlyCharging) {
-                                                        "0% (Dicas)"
-                                                    } else {
-                                                        "${batterySinceCharge.phoneBatteryUsedPercent}% (${batterySinceCharge.startBatteryPercent}% → ${batterySinceCharge.currentBatteryPercent}%)"
-                                                    },
-                                                    style = MaterialTheme.typography.titleMedium,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(
-                                            "Aktiviti sejak cabut cas: ${batterySinceCharge.totalGpsFixes}x semakan GPS • ${batterySinceCharge.totalUploads}x hantar lokasi",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-
-                                Spacer(Modifier.height(8.dp))
-
-                                if (appBatteryLogs.isEmpty()) {
-                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            "Belum ada rekod. Rekod dijana automatik setiap 30 minit, perubahan 5% bateri, atau pertukaran mod GPS.",
-                                            textAlign = TextAlign.Center,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                } else {
-                                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-                                        items(appBatteryLogs) { item ->
-                                            Card(
-                                                shape = RoundedCornerShape(12.dp),
-                                                colors = CardDefaults.cardColors(
-                                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                                ),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Column(modifier = Modifier.padding(12.dp).fillMaxWidth()) {
-                                                    Text(
-                                                        item.summary,
-                                                        style = MaterialTheme.typography.bodyMedium,
-                                                        fontWeight = FontWeight.SemiBold
-                                                    )
-                                                    if (item.detail.isNotBlank()) {
-                                                        Text(
-                                                            item.detail,
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                            modifier = Modifier.padding(top = 2.dp)
-                                                        )
-                                                    }
-                                                    if (item.timestampText.isNotBlank()) {
-                                                        Text(
-                                                            item.timestampText,
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.padding(top = 4.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            3 -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Log Diagnostik & Perjalanan (.txt)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                        Text(
-                                            "Rangkaian: ${AppDiagnosticLogHelper.detectNetworkMode(context)} • Barisan: $offlineQueueCount titik",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                    Row {
-                                        IconButton(onClick = {
-                                            AppDiagnosticLogHelper.logTripCheckpointNow(context)
-                                            diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
-                                            todayTripSummary = AppDiagnosticLogHelper.getTodayTripSummary(context)
-                                            Toast.makeText(context, "Ringkasan perjalanan direkod!", Toast.LENGTH_SHORT).show()
-                                        }) {
-                                            Icon(Icons.Default.AddCircleOutline, contentDescription = "Rekod Perjalanan", tint = MaterialTheme.colorScheme.primary)
-                                        }
-                                        IconButton(onClick = {
-                                            AppDiagnosticLogHelper.flushGpsDriftSummary(context)
-                                            diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
-                                            todayTripSummary = AppDiagnosticLogHelper.getTodayTripSummary(context)
-                                            offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
-                                            Toast.makeText(context, "Log sistem disegar semula.", Toast.LENGTH_SHORT).show()
-                                        }) {
-                                            Icon(Icons.Default.Refresh, contentDescription = "Segar semula")
-                                        }
-                                        IconButton(onClick = {
-                                            AppDiagnosticLogHelper.exportToDownloads(context)
-                                                .onSuccess { fileName ->
-                                                    Toast.makeText(context, "Disimpan ke Downloads/$fileName", Toast.LENGTH_LONG).show()
-                                                }
-                                                .onFailure { err ->
-                                                    Toast.makeText(context, err.message ?: "Gagal eksport.", Toast.LENGTH_SHORT).show()
-                                                }
-                                        }) {
-                                            Icon(Icons.Default.Download, contentDescription = "Eksport .txt", tint = MaterialTheme.colorScheme.primary)
-                                        }
-                                        if (diagnosticLogs.isNotEmpty()) {
-                                            IconButton(onClick = { showClearPrivateLogDialog = true }) {
-                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Padam Log", tint = MaterialTheme.colorScheme.error)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                Spacer(Modifier.height(6.dp))
-
-                                // Kad Ringkasan Perjalanan & Jarak Pemanduan Hari Ini
-                                Card(
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                "Perjalanan & Jarak Hari Ini",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                                            )
-                                            Text(
-                                                "${todayTripSummary.tripCount}x perjalanan • ${todayTripSummary.movingSeconds / 60L} min bergerak",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                        Spacer(Modifier.height(6.dp))
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Column {
-                                                Text("Jumlah Jarak", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                Text(
-                                                    String.format(Locale.US, "%.2f km", todayTripSummary.distanceKm),
-                                                    style = MaterialTheme.typography.titleMedium,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                            }
-                                            Column(horizontalAlignment = Alignment.End) {
-                                                Text("Kelajuan Maksimum", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                Text(
-                                                    "${todayTripSummary.maxSpeedKmh.roundToInt()} km/j",
-                                                    style = MaterialTheme.typography.titleMedium,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-
-                                Spacer(Modifier.height(6.dp))
-
-                                // Penapis kategori 4 log diagnostik
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    item {
-                                        FilterChip(
-                                            selected = diagCategoryFilter == null,
-                                            onClick = {
-                                                diagCategoryFilter = null
-                                                diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, null)
-                                            },
-                                            label = { Text("Semua", style = MaterialTheme.typography.labelSmall) }
-                                        )
-                                    }
-                                    items(DiagnosticCategory.entries) { cat ->
-                                        FilterChip(
-                                            selected = diagCategoryFilter == cat,
-                                            onClick = {
-                                                diagCategoryFilter = cat
-                                                diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, cat)
-                                            },
-                                            label = { Text(cat.label, style = MaterialTheme.typography.labelSmall) }
-                                        )
-                                    }
-                                }
-
-                                Spacer(Modifier.height(6.dp))
-
-                                if (diagnosticLogs.isEmpty()) {
-                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            "Belum ada rekod dalam kategori ini. Rekod dijana automatik semasa servis berjalan, muat naik gagal/pulih, atau pergerakan dikesan.",
-                                            textAlign = TextAlign.Center,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                } else {
-                                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-                                        items(diagnosticLogs) { item ->
-                                            val catIcon = when (item.category) {
-                                                DiagnosticCategory.SYNC -> Icons.Default.SyncProblem
-                                                DiagnosticCategory.SERVIS -> Icons.Default.HealthAndSafety
-                                                DiagnosticCategory.GPS -> Icons.Default.GpsFixed
-                                                DiagnosticCategory.TRIP -> Icons.Default.DirectionsCar
-                                            }
-                                            val catColor = when (item.category) {
-                                                DiagnosticCategory.SYNC -> Color(0xFFE65100)
-                                                DiagnosticCategory.SERVIS -> Color(0xFF1565C0)
-                                                DiagnosticCategory.GPS -> Color(0xFF6A1B9A)
-                                                DiagnosticCategory.TRIP -> Color(0xFF2E7D32)
-                                            }
-                                            Card(
-                                                shape = RoundedCornerShape(12.dp),
-                                                colors = CardDefaults.cardColors(
-                                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                                ),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                                                    verticalAlignment = Alignment.Top
-                                                ) {
-                                                    Icon(catIcon, null, tint = catColor, modifier = Modifier.padding(top = 2.dp))
-                                                    Spacer(Modifier.width(10.dp))
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(
-                                                            "[${item.category.tag}] ${item.title}",
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                            fontWeight = FontWeight.SemiBold
-                                                        )
-                                                        if (item.detail.isNotBlank()) {
-                                                            Text(
-                                                                item.detail,
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                                modifier = Modifier.padding(top = 2.dp)
-                                                            )
-                                                        }
-                                                        if (item.timestampText.isNotBlank()) {
-                                                            Text(
-                                                                item.timestampText,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = catColor,
-                                                                modifier = Modifier.padding(top = 4.dp)
-                                                            )
-                                                        }
-                                                    }
-                                                }
                                             }
                                         }
                                     }
@@ -1344,7 +790,7 @@ fun MainDashboardScreen(
                         }
                     }
                 }
-                4 -> {
+                3 -> {
                     val code = uiState.familyGroup?.inviteCode ?: "-"
                     val me = uiState.members.find { it.uid == mapViewModel.currentUserId }
                     Column(
@@ -1373,7 +819,6 @@ fun MainDashboardScreen(
                             }
                         }
 
-                        // Kad Nama Panggilan Peribadi Ahli Keluarga (Real-Time)
                         if (uiState.members.isNotEmpty()) {
                             Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                                 Column(
@@ -1501,7 +946,7 @@ fun MainDashboardScreen(
                             }
                         }
 
-                        // Kad Tetapan Bunyi Notifikasi Tersuai (Nada Sistem / Fail Audio MP3)
+                        // Kad Tetapan Bunyi Notifikasi Tersuai
                         Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1510,7 +955,6 @@ fun MainDashboardScreen(
                                     Text("Bunyi Notifikasi Tersuai", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                                 }
 
-                                // 1. Bunyi Zon Selamat (Masuk / Keluar Zon)
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text("Zon Selamat (Masuk / Keluar Zon)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
@@ -1548,7 +992,6 @@ fun MainDashboardScreen(
 
                                 HorizontalDivider()
 
-                                // 2. Bunyi Amaran Kecemasan SOS
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text("Amaran Kecemasan SOS", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
@@ -1582,6 +1025,34 @@ fun MainDashboardScreen(
                                             Text("Fail MP3/Audio", style = MaterialTheme.typography.labelSmall)
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        // Kad Diagnostik Sistem (Log Sync, GPS, Servis & Eksport .txt)
+                        Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.padding(14.dp).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Diagnostik Sistem", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        "${AppDiagnosticLogHelper.detectNetworkMode(context)} • $offlineQueueCount barisan",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                FilledTonalButton(onClick = {
+                                    AppDiagnosticLogHelper.flushGpsDriftSummary(context)
+                                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
+                                    offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
+                                    showDiagnosticsDialog = true
+                                }) {
+                                    Icon(Icons.Default.HealthAndSafety, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Lihat Log")
                                 }
                             }
                         }
