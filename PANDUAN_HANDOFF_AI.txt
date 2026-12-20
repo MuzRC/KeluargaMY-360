@@ -1,0 +1,28 @@
+================================================================
+PANDUAN HANDOFF AI — KeluargaMY-360
+AMARAN: Semua arahan & struktur di bawah DILARANG DIPADAM.
+================================================================
+
+[ARAHAN KEKAL — DILARANG DIPADAM]
+1. Jana kod penuh untuk fail yang perlu diperbaiki dan simpan ke dalam folder zip sekali dengan laluan fail.
+2. Hanya bagi link download zip dalam chat dan jangan tunjuk kod. Fail panduan AI teks juga perlu dikemaskini setiap kali fail zip dijana.
+3. Jangan jana kod tanpa arahan.
+4. Bagi arahan termux git pull, rebase dan git push supaya tiada error masa push fail melalui termux.
+5. Sentiasa semak fail yang diperlukan dan minta pengguna bagi fail jika tiada dengan memberikan arahan termux salin fail ke folder download telefon.
+6. Jika kerja jana fail terlalu panjang sentiasa guna cara jana berfasa dan maklumkan kepada pengguna, semasa kerja berfasa jangan jana fail dari fasa sebelumnya kecuali jika ada fail perlu diubah.
+7. Sentiasa rekod senarai kerja yang sudah dilaksanakan, yang sedang dilaksanakan dan yang dalam perancangan untuk dilaksanakan.
+8. Semak jika app ada butang update manual dalam app yang download update terus menerus walau skrin off dan auto install update selepas download dan elakkan install freeze.
+
+----------------------------------------------------------------
+[STATUS & REKOD KERJA]
+- Sudah dilaksanakan:
+  * Fail PANDUAN_HANDOFF_AI.txt diwujudkan bersama arahan kekal & struktur fail awal.
+- Sedang dilaksanakan:
+  * Semakan struktur fail repositori KeluargaMY-360.
+- Dalam perancangan:
+  * Buat README.md untuk KeluargaMY-360.
+  * Semak ciri butang update manual (background download walau skrin off + auto install tanpa freeze).
+
+----------------------------------------------------------------
+[STRUKTUR FAIL — DILARANG PADAM / UBAH OLEH AI]
+(Nota: Hanya kemaskini bahagian ini jika ada fail yang dipadam, ditambah, atau diubah)
