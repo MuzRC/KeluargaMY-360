@@ -16,12 +16,24 @@ AMARAN: Semua arahan & struktur di bawah DILARANG DIPADAM.
 ----------------------------------------------------------------
 [STATUS & REKOD KERJA]
 - Sudah dilaksanakan:
-  * Fail PANDUAN_HANDOFF_AI.txt diwujudkan bersama arahan kekal & struktur fail awal.
+  * Fail PANDUAN_HANDOFF_AI.txt diwujudkan bersama 8 arahan kekal & struktur fail awal.
+  * Audit 9 fail utama (AndroidManifest.xml, app/build.gradle.kts, file_paths.xml, README.md, version.json, ApkUpdateInstaller.kt, AppUpdateHelper.kt, UpdateChecker.kt, MainDashboardScreen.kt).
+  * Penjanaan README.md lengkap berdasarkan fail sebenar projek (dimuatkan dalam zip bersama kemas kini PANDUAN_HANDOFF_AI.txt).
+  * Semakan arahan #8 (butang kemas kini manual, muat turun berterusan skrin mati, auto-install, dan risiko install freeze) selesai diaudit tanpa mengubah kod tanpa arahan.
 - Sedang dilaksanakan:
-  * Semakan struktur fail repositori KeluargaMY-360.
+  * Menunggu pengesahan pengguna untuk push README.md & PANDUAN_HANDOFF_AI.txt ke GitHub serta keputusan sama ada mahu meneruskan pembaikan sistem kemas kini (arahan #8).
 - Dalam perancangan:
-  * Buat README.md untuk KeluargaMY-360.
-  * Semak ciri butang update manual (background download walau skrin off + auto install tanpa freeze).
+  * Fasa 1 (jika diarahkan): Pembaikan ApkUpdateInstaller.kt, AndroidManifest.xml (penerima statik DOWNLOAD_COMPLETE / PackageInstaller), AppUpdateHelper.kt, dan MainDashboardScreen.kt supaya tahan skrin mati/proses terbunuh, tiada I/O polling pada Main thread, ada pengesahan integriti APK & butang Batal/Ulang jika STATUS_PAUSED, serta notifikasi boleh diklik apabila Android menyekat BAL.
+  * Penyelarasan versi antara app/build.gradle.kts (v1.0.0 / code 1), version.json (v2.2.0 / code 220), dan utiliti semakan bertindih (AppUpdateHelper.kt vs UpdateChecker.kt).
+  * Semakan fail .github/workflows/ (jika ada), KeluargaApp.kt, MainActivity.kt, PermissionHelper.kt, dan BatteryHelper.kt sebelum pengubahan kod fasa pembaikan.
+
+----------------------------------------------------------------
+[HASIL AUDIT RINGKAS — ARAHAN #8 (KEMAS KINI MANUAL)]
+- Butang update manual: ADA di Tab Tetapan -> Kad 'Versi Aplikasi' -> butang 'Semak Kemas Kini' (memanggil AppUpdateHelper.kt). UpdateChecker.kt wujud tetapi tidak dipakai di UI.
+- Muat turun berterusan walau skrin off: SEBAHAGIAN (guna DownloadManager sistem), namun completionReceiver didaftar secara dinamik dalam RAM sahaja & activeDownloadId tidak disimpan kekal; jika proses app dimatikan sistem semasa skrin off, status muat turun hilang dan menekan semula akan memadam APK sedia ada.
+- Auto install selepas download: TERHAD / BERISIKO DISEKAT pada Android 10–15 (targetSdk 35) kerana Background Activity Launch (BAL) menyekat context.startActivity() dari latar belakang/skrin mati tanpa PendingIntent notifikasi/interaksi pengguna; tiada guard tunggal untuk elak pelancaran berganda; tiada semakan canInstallPackages sebelum auto-launch; menekan 'Sembunyi' menutup dialog dan menyembunyikan status gagal/selesai.
+- Elakkan install freeze: PERLU DIPERBAIKI — polling dm.query() dan semakan fail berjalan setiap 400ms di Dispatchers.Main.immediate (risiko jank/ANR), tiada semakan integriti APK (saiz/getPackageArchiveInfo), tiada pengendalian COLUMN_REASON bagi STATUS_PAUSED (pengguna terkunci kerana dialog tidak boleh dibatal dan activeDownloadId menghalang muat turun baru), dan tiada status ralat PackageInstaller API.
+- Ketidakselarasan versi: app/build.gradle.kts (1.0.0 / code 1) berbeza daripada version.json (2.2.0 / code 220).
 
 ----------------------------------------------------------------
 [STRUKTUR FAIL — DILARANG PADAM / UBAH OLEH AI]
