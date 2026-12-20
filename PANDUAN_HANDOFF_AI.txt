@@ -26,3 +26,91 @@ AMARAN: Semua arahan & struktur di bawah DILARANG DIPADAM.
 ----------------------------------------------------------------
 [STRUKTUR FAIL — DILARANG PADAM / UBAH OLEH AI]
 (Nota: Hanya kemaskini bahagian ini jika ada fail yang dipadam, ditambah, atau diubah)
+.
+|____PANDUAN_HANDOFF_AI.txt
+|____README.md
+|____app
+| |____build.gradle.kts
+| |____proguard-rules.pro
+| |____src
+| | |____main
+| | | |____AndroidManifest.xml
+| | | |____java
+| | | | |____com
+| | | | | |____muzrc
+| | | | | | |____keluargamy360
+| | | | | | | |____KeluargaApp.kt
+| | | | | | | |____MainActivity.kt
+| | | | | | | |____data
+| | | | | | | | |____local
+| | | | | | | | | |____SecureStorage.kt
+| | | | | | | | |____model
+| | | | | | | | | |____ActivityLogItem.kt
+| | | | | | | | | |____FamilyGroup.kt
+| | | | | | | | | |____HistoryPoint.kt
+| | | | | | | | | |____SafePlace.kt
+| | | | | | | | | |____User.kt
+| | | | | | | | | |____UserLocation.kt
+| | | | | | | | |____repository
+| | | | | | | | | |____AuthRepository.kt
+| | | | | | | | | |____FamilyRepository.kt
+| | | | | | | | | |____LocationRepository.kt
+| | | | | | | |____service
+| | | | | | | | |____BootReceiver.kt
+| | | | | | | | |____GeofenceReceiver.kt
+| | | | | | | | |____LocationTrackingService.kt
+| | | | | | | | |____MyFirebaseMessagingService.kt
+| | | | | | | |____ui
+| | | | | | | | |____auth
+| | | | | | | | | |____AuthViewModel.kt
+| | | | | | | | | |____LoginScreen.kt
+| | | | | | | | | |____RegisterScreen.kt
+| | | | | | | | |____family
+| | | | | | | | | |____FamilyViewModel.kt
+| | | | | | | | | |____JoinCreateScreen.kt
+| | | | | | | | | |____UnlockFamilyScreen.kt
+| | | | | | | | |____map
+| | | | | | | | | |____MapMarkerHelper.kt
+| | | | | | | | | |____MapScreen.kt
+| | | | | | | | | |____MapViewModel.kt
+| | | | | | | | | |____MemberCard.kt
+| | | | | | | | |____navigation
+| | | | | | | | | |____AppNavigation.kt
+| | | | | | | | | |____MainDashboardScreen.kt
+| | | | | | | | |____places
+| | | | | | | | | |____PlacesScreen.kt
+| | | | | | | | |____theme
+| | | | | | | | | |____Color.kt
+| | | | | | | | | |____Theme.kt
+| | | | | | | |____util
+| | | | | | | | |____ApkUpdateInstaller.kt
+| | | | | | | | |____AppDiagnosticLogHelper.kt
+| | | | | | | | |____AppUpdateHelper.kt
+| | | | | | | | |____BatteryHelper.kt
+| | | | | | | | |____CrashAlertBus.kt
+| | | | | | | | |____CryptoHelper.kt
+| | | | | | | | |____DeviceRingerHelper.kt
+| | | | | | | | |____NotificationSoundHelper.kt
+| | | | | | | | |____OfflineRouteQueueHelper.kt
+| | | | | | | | |____PermissionHelper.kt
+| | | | | | | | |____RoadDistanceHelper.kt
+| | | | | | | | |____UpdateChecker.kt
+| | | |____res
+| | | | |____drawable
+| | | | | |____ic_launcher_background.xml
+| | | | | |____ic_launcher_foreground.xml
+| | | | |____mipmap-anydpi-v26
+| | | | | |____ic_launcher.xml
+| | | | | |____ic_launcher_round.xml
+| | | | |____values
+| | | | | |____strings.xml
+| | | | | |____themes.xml
+| | | | |____xml
+| | | | | |____file_paths.xml
+|____firestore.rules
+|____gradle
+|____gradle.properties
+| |____wrapper
+| | |____gradle-wrapper.properties
+|____settings.gradle.kts
+|____version.json
