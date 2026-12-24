@@ -19,6 +19,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import com.muzrc.keluargamy360.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -175,7 +176,7 @@ object ApkUpdateInstaller {
 
             val destinationFile = File(downloadDir, safeFileName)
 
-            // 2. Jika APK dengan nama sama sudah sedia dimuat turun dan sah, terus pasang tanpa muat turun semula
+            // 2. Jika APK dengan nama sama sudah sedia dimuat turun, sah, dan lebih baharu, terus pasang
             if (destinationFile.exists() && isValidApkFile(appContext, destinationFile)) {
                 saveDownloadMetadata(
                     context = appContext,
@@ -288,9 +289,14 @@ object ApkUpdateInstaller {
 
     /**
      * Menyegerakkan status muat turun tertangguh apabila aplikasi dibuka semula
-     * atau kembali ke latar depan (selepas skrin dimatikan / proses terbunuh).
+     * atau kembali ke latar depan (selepas skrin dimatikan / proses terbunuh /
+     * pengguna kembali dari tetapan kebenaran pemasangan).
      */
-    fun syncPendingDownload(context: Context, autoLaunchIfReady: Boolean = false) {
+    fun syncPendingDownload(
+        context: Context,
+        autoLaunchIfReady: Boolean = false,
+        isForegroundContext: Boolean = false
+    ) {
         val appContext = context.applicationContext
         ioScope.launch {
             val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
@@ -327,7 +333,8 @@ object ApkUpdateInstaller {
                             downloadId = savedId,
                             snapshot = snapshot,
                             fallbackFile = savedPath?.let { File(it) },
-                            targetVersion = savedVersion
+                            targetVersion = savedVersion,
+                            forceForegroundReady = isForegroundContext
                         )
                     }
                     DownloadManager.STATUS_FAILED -> {
@@ -344,9 +351,25 @@ object ApkUpdateInstaller {
             if (!savedPath.isNullOrBlank()) {
                 val apkFile = File(savedPath)
                 if (apkFile.exists() && isValidApkFile(appContext, apkFile)) {
+                    // Jika aplikasi sudah berjaya dipasang ke versi sama/lebih baharu, bersihkan fail lama
+                    if (!isApkNewerThanInstalled(appContext, apkFile)) {
+                        try {
+                            apkFile.delete()
+                        } catch (_: Exception) {
+                        }
+                        clearDownloadMetadata(appContext)
+                        cancelUpdateNotification(appContext)
+                        if (_downloadState.value is ApkDownloadState.ReadyToInstall) {
+                            _downloadState.value = ApkDownloadState.Idle
+                        }
+                        return@launch
+                    }
+
                     _downloadState.value = ApkDownloadState.ReadyToInstall(apkFile, savedVersion)
                     val shouldAutoLaunch = autoLaunchIfReady && isPendingAutoInstall(appContext)
-                    if (shouldAutoLaunch && canInstallPackages(appContext) && isAppInForegroundAndInteractive(appContext)) {
+                    val isInteractive = isScreenInteractive(appContext)
+                    val canLaunchNow = isForegroundContext || isAppInForegroundAndInteractive(appContext)
+                    if (shouldAutoLaunch && canInstallPackages(appContext) && isInteractive && canLaunchNow) {
                         setPendingAutoInstall(appContext, false)
                         launchInstallerInternal(appContext, apkFile, -1L)
                     }
@@ -358,6 +381,21 @@ object ApkUpdateInstaller {
                 }
             }
         }
+    }
+
+    /**
+     * Mengendalikan intent terus daripada notifikasi kemas kini jika diarahkan ke MainActivity.
+     */
+    fun handleInstallIntent(context: Context, intent: Intent?) {
+        val apkPath = intent?.getStringExtra(EXTRA_TRIGGER_APK_INSTALL_PATH) ?: return
+        intent.removeExtra(EXTRA_TRIGGER_APK_INSTALL_PATH)
+        val apkFile = File(apkPath)
+        if (!canInstallPackages(context)) {
+            setPendingAutoInstall(context.applicationContext, true)
+            openInstallPermissionSettings(context)
+            return
+        }
+        launchInstaller(context, apkFile)
     }
 
     /**
@@ -398,7 +436,8 @@ object ApkUpdateInstaller {
                         downloadId = completedId,
                         snapshot = snapshot,
                         fallbackFile = savedPath?.let { File(it) },
-                        targetVersion = savedVersion
+                        targetVersion = savedVersion,
+                        forceForegroundReady = false
                     )
                 } else if (snapshot.status == DownloadManager.STATUS_FAILED) {
                     clearDownloadMetadata(appContext)
@@ -460,7 +499,8 @@ object ApkUpdateInstaller {
                                 downloadId = downloadId,
                                 snapshot = snapshot,
                                 fallbackFile = destinationFile,
-                                targetVersion = targetVersion
+                                targetVersion = targetVersion,
+                                forceForegroundReady = false
                             )
                             break
                         }
@@ -483,7 +523,8 @@ object ApkUpdateInstaller {
         downloadId: Long,
         snapshot: DownloadSnapshot,
         fallbackFile: File?,
-        targetVersion: String
+        targetVersion: String,
+        forceForegroundReady: Boolean
     ) {
         // Elak pemprosesan berganda jika broadcast & polling selesai hampir serentak
         synchronized(stateLock) {
@@ -524,7 +565,7 @@ object ApkUpdateInstaller {
             apkFile = resolvedFile,
             downloadId = downloadId,
             targetVersion = targetVersion,
-            forceAutoLaunch = false
+            forceAutoLaunch = forceForegroundReady && isScreenInteractive(appContext)
         )
     }
 
@@ -598,7 +639,7 @@ object ApkUpdateInstaller {
             withContext(Dispatchers.Main) {
                 try {
                     appContext.startActivity(installIntent)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     Toast.makeText(
                         appContext,
                         "Gagal membuka pemasang: sila ketik notifikasi kemas kini.",
@@ -699,14 +740,14 @@ object ApkUpdateInstaller {
     /**
      * Mengesahkan fail APK yang dimuat turun:
      * 1. Saiz fail munasabah (>= 512 KB).
-     * 2. Kepala fail ZIP/APK sah ('PK').
+     * 2. Kepala fail ZIP/APK sah (bait 0x50 0x4B 0x03 0x04 / PK).
      * 3. PackageManager dapat membaca arkib APK dan packageName sepadan dengan aplikasi ini.
      */
     private fun isValidApkFile(appContext: Context, apkFile: File): Boolean {
         if (!apkFile.exists() || !apkFile.isFile) return false
         if (apkFile.length() < MIN_VALID_APK_BYTES) return false
 
-        // Semak magic bytes ZIP (PK) untuk tolak halaman ralat HTML
+        // Semak magic bytes ZIP (PK 0x03 0x04) untuk tolak halaman ralat HTML
         try {
             val header = ByteArray(4)
             FileInputStream(apkFile).use { fis ->
@@ -721,6 +762,16 @@ object ApkUpdateInstaller {
             return false
         }
 
+        val apkVersionCode = readApkVersionCode(appContext, apkFile)
+        return apkVersionCode != null && apkVersionCode > 0L
+    }
+
+    private fun isApkNewerThanInstalled(appContext: Context, apkFile: File): Boolean {
+        val apkVersionCode = readApkVersionCode(appContext, apkFile) ?: return false
+        return apkVersionCode > BuildConfig.VERSION_CODE.toLong()
+    }
+
+    private fun readApkVersionCode(appContext: Context, apkFile: File): Long? {
         return try {
             val pm = appContext.packageManager
             @Suppress("DEPRECATION")
@@ -732,11 +783,13 @@ object ApkUpdateInstaller {
             } else {
                 pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
             }
-            pkgInfo != null &&
-                pkgInfo.packageName == appContext.packageName &&
-                PackageInfoCompat.getLongVersionCode(pkgInfo) > 0L
+            if (pkgInfo != null && pkgInfo.packageName == appContext.packageName) {
+                PackageInfoCompat.getLongVersionCode(pkgInfo)
+            } else {
+                null
+            }
         } catch (_: Exception) {
-            false
+            null
         }
     }
 
@@ -757,9 +810,13 @@ object ApkUpdateInstaller {
         return fallbackFile
     }
 
-    private fun isAppInForegroundAndInteractive(appContext: Context): Boolean {
+    private fun isScreenInteractive(appContext: Context): Boolean {
         val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (powerManager?.isInteractive != true) return false
+        return powerManager?.isInteractive == true
+    }
+
+    private fun isAppInForegroundAndInteractive(appContext: Context): Boolean {
+        if (!isScreenInteractive(appContext)) return false
 
         val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             ?: return false

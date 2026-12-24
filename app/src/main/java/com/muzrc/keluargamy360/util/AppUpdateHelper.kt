@@ -204,11 +204,8 @@ object AppUpdateHelper {
         if (rawBody.isBlank()) return fallback
 
         val normalized = rawBody
-            .replace("
-", "
-")
-            .replace("", "
-")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
             .trim()
 
         val cleanedLines = mutableListOf<String>()
@@ -227,8 +224,8 @@ object AppUpdateHelper {
             }
 
             val cleaned = trimmed
-                .replace(Regex("^#{1,6}\s*"), "")
-                .replace(Regex("^[-*]\s+"), "• ")
+                .replace(Regex("^#{1,6}\\s*"), "")
+                .replace(Regex("^[-*]\\s+"), "• ")
                 .replace("**", "")
                 .replace("__", "")
                 .replace("`", "")
@@ -244,8 +241,7 @@ object AppUpdateHelper {
             cleanedLines.removeAt(cleanedLines.lastIndex)
         }
 
-        return cleanedLines.joinToString("
-").ifBlank { fallback }
+        return cleanedLines.joinToString("\n").ifBlank { fallback }
     }
 
     /**

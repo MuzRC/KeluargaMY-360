@@ -5,6 +5,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.PersistentCacheSettings
+import com.muzrc.keluargamy360.util.ApkUpdateInstaller
 import com.muzrc.keluargamy360.util.NotificationSoundHelper
 import org.maplibre.android.MapLibre
 import org.maplibre.android.offline.OfflineManager
@@ -26,6 +27,11 @@ class KeluargaApp : Application() {
         configureMapLibreCache()
 
         NotificationSoundHelper.ensureAllChannels(this)
+        ApkUpdateInstaller.syncPendingDownload(
+            context = this,
+            autoLaunchIfReady = false,
+            isForegroundContext = false
+        )
     }
 
     private fun configureFirestoreCache() {

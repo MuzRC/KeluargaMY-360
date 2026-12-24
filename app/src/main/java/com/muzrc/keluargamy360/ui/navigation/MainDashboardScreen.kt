@@ -178,7 +178,7 @@ fun MainDashboardScreen(
         AlertDialog(
             onDismissRequest = {
                 if (!isDownloading) {
-                    ApkUpdateInstaller.resetState()
+                    if (failedState != null) ApkUpdateInstaller.resetState()
                     availableUpdate = null
                 }
             },
@@ -239,17 +239,24 @@ fun MainDashboardScreen(
                                         dl.totalMb
                                     ),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = if (dl.isPaused) Color(0xFFFF9800) else MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             } else {
                                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                            if (dl.statusMessage.isNotBlank()) {
                                 Text(
-                                    text = "Menyediakan muat turun...",
+                                    text = dl.statusMessage,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = if (dl.isPaused) Color(0xFFFF9800) else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            Text(
+                                text = "Muat turun diteruskan walaupun skrin dimatikan.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                         is ApkDownloadState.ReadyToInstall -> {
                             Text(
@@ -295,7 +302,8 @@ fun MainDashboardScreen(
                                 ApkUpdateInstaller.startDownloadAndInstall(
                                     context = context,
                                     downloadUrl = update.downloadUrl,
-                                    apkFileName = update.apkFileName
+                                    apkFileName = update.apkFileName,
+                                    targetVersion = update.latestVersion
                                 )
                             }
                         }
@@ -313,15 +321,34 @@ fun MainDashboardScreen(
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = {
-                        if (!isDownloading) {
-                            ApkUpdateInstaller.resetState()
+                if (isDownloading) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(
+                            onClick = {
+                                ApkUpdateInstaller.cancelActiveDownload(context)
+                            }
+                        ) {
+                            Text("Batal", color = MaterialTheme.colorScheme.error)
                         }
-                        availableUpdate = null
+                        TextButton(
+                            onClick = {
+                                availableUpdate = null
+                            }
+                        ) {
+                            Text("Sembunyi")
+                        }
                     }
-                ) {
-                    Text(if (isDownloading) "Sembunyi" else "Nanti")
+                } else {
+                    TextButton(
+                        onClick = {
+                            if (failedState != null) {
+                                ApkUpdateInstaller.resetState()
+                            }
+                            availableUpdate = null
+                        }
+                    ) {
+                        Text(if (readyState != null) "Tutup" else "Nanti")
+                    }
                 }
             }
         )
@@ -1057,57 +1084,159 @@ fun MainDashboardScreen(
                             }
                         }
 
+                        // Kad Versi Aplikasi & Status Langsung Muat Turun / Pasang Kemas Kini
                         Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                            Row(
+                            Column(
                                 modifier = Modifier.padding(14.dp).fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Versi Aplikasi", style = MaterialTheme.typography.labelMedium)
-                                    Text(
-                                        "KeluargaMY360 v${BuildConfig.VERSION_NAME}",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                FilledTonalButton(
-                                    enabled = !isCheckingUpdate,
-                                    onClick = {
-                                        isCheckingUpdate = true
-                                        coroutineScope.launch {
-                                            val result = AppUpdateHelper.checkForUpdates()
-                                            isCheckingUpdate = false
-                                            when (result) {
-                                                is AppUpdateResult.UpToDate -> {
-                                                    Toast.makeText(
-                                                        context,
-                                                        "Aplikasi sudah menggunakan versi terkini (v${result.currentVersion}).",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                }
-                                                is AppUpdateResult.UpdateAvailable -> {
-                                                    availableUpdate = result
-                                                }
-                                                is AppUpdateResult.Error -> {
-                                                    Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Versi Aplikasi", style = MaterialTheme.typography.labelMedium)
+                                        Text(
+                                            "KeluargaMY360 v${BuildConfig.VERSION_NAME}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    FilledTonalButton(
+                                        enabled = !isCheckingUpdate && apkDownloadState !is ApkDownloadState.Downloading,
+                                        onClick = {
+                                            isCheckingUpdate = true
+                                            coroutineScope.launch {
+                                                val result = AppUpdateHelper.checkForUpdates()
+                                                isCheckingUpdate = false
+                                                when (result) {
+                                                    is AppUpdateResult.UpToDate -> {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Aplikasi sudah menggunakan versi terkini (v${result.currentVersion}).",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                    is AppUpdateResult.UpdateAvailable -> {
+                                                        availableUpdate = result
+                                                    }
+                                                    is AppUpdateResult.Error -> {
+                                                        Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                                                    }
                                                 }
                                             }
                                         }
+                                    ) {
+                                        if (isCheckingUpdate) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Menyemak...")
+                                        } else {
+                                            Icon(Icons.Default.SystemUpdate, null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Semak Kemas Kini")
+                                        }
                                     }
-                                ) {
-                                    if (isCheckingUpdate) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp
+                                }
+
+                                // Status langsung muat turun / siap pasang kekal nampak walaupun dialog disembunyikan
+                                when (val dl = apkDownloadState) {
+                                    is ApkDownloadState.Downloading -> {
+                                        HorizontalDivider()
+                                        if (dl.totalMb > 0f) {
+                                            LinearProgressIndicator(
+                                                progress = { dl.progressPercent / 100f },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Text(
+                                                text = String.format(
+                                                    Locale.US,
+                                                    "Memuat turun kemas kini: %d%% (%.1f / %.1f MB)",
+                                                    dl.progressPercent,
+                                                    dl.downloadedMb,
+                                                    dl.totalMb
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (dl.isPaused) Color(0xFFFF9800) else MaterialTheme.colorScheme.primary,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                        }
+                                        if (dl.statusMessage.isNotBlank()) {
+                                            Text(
+                                                text = dl.statusMessage,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (dl.isPaused) Color(0xFFFF9800) else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "Berjalan di latar belakang (skrin mati disokong)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    ApkUpdateInstaller.cancelActiveDownload(context)
+                                                }
+                                            ) {
+                                                Text("Batal", color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                    is ApkDownloadState.ReadyToInstall -> {
+                                        HorizontalDivider()
+                                        val versionTag = if (dl.targetVersion.isNotBlank()) " v${dl.targetVersion}" else ""
+                                        Text(
+                                            text = "Kemas kini$versionTag telah selesai dimuat turun dan sedia dipasang.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF4CAF50),
+                                            fontWeight = FontWeight.Bold
                                         )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text("Menyemak...")
-                                    } else {
-                                        Icon(Icons.Default.SystemUpdate, null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Semak Kemas Kini")
+                                        Button(
+                                            onClick = {
+                                                if (!ApkUpdateInstaller.canInstallPackages(context)) {
+                                                    showInstallPermDialog = true
+                                                } else {
+                                                    ApkUpdateInstaller.launchInstaller(context, dl.apkFile)
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Icon(Icons.Default.InstallMobile, null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Pasang Kemas Kini Sekarang")
+                                        }
                                     }
+                                    is ApkDownloadState.Failed -> {
+                                        HorizontalDivider()
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = dl.reason,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(onClick = { ApkUpdateInstaller.resetState() }) {
+                                                Text("Tutup")
+                                            }
+                                        }
+                                    }
+                                    ApkDownloadState.Idle -> Unit
                                 }
                             }
                         }
