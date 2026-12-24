@@ -1,0 +1,28 @@
+================================================================
+PANDUAN HANDOFF AI — KeluargaMY-360 (INDEKS UTAMA)
+AMARAN: Semua arahan kekal di bawah DILARANG DIPADAM.
+================================================================
+
+[MAKLUMAT PROJEK]
+- Nama Aplikasi : KeluargaMY360
+- Package ID    : com.muzrc.keluargamy360
+- Repositori    : https://github.com/MuzRC/KeluargaMY-360
+- Bahasa/Stack  : Kotlin, Jetpack Compose (Material 3), MapLibre, Firebase (Auth/Firestore/FCM)
+- SDK           : minSdk 26, compileSdk 35, targetSdk 35, Java/Kotlin 21
+- CI/CD         : .github/workflows/build-apk.yml (suntik versi dinamik + kemaskini version.json automatik)
+- Secrets Repo  : GEMINI_API_KEY, GOOGLE_SERVICES_JSON, KEY_ALIAS, KEY_PASSWORD, KEYSTORE_BASE64, STORE_PASSWORD
+
+[PETA FAIL PANDUAN DALAM FOLDER docs/]
+- docs/handoff.txt  : Indeks utama & 8 arahan kekal (fail ini).
+- docs/status.txt   : Rekod kerja sudah dilaksanakan, sedang dilaksanakan, dalam perancangan & hasil audit.
+- docs/struktur.txt : Pokok struktur fail penuh projek (dikemaskini hanya jika fail ditambah/ubah/padam).
+
+[ARAHAN KEKAL — DILARANG DIPADAM]
+1. Jana kod penuh untuk fail yang perlu diperbaiki dan simpan ke dalam folder zip sekali dengan laluan fail.
+2. Hanya bagi link download zip dalam chat dan jangan tunjuk kod. Fail panduan AI teks dalam folder docs/ (docs/handoff.txt, docs/status.txt, docs/struktur.txt) juga perlu dikemaskini setiap kali fail zip dijana.
+3. Jangan jana kod tanpa arahan.
+4. Bagi arahan termux git pull, rebase dan git push supaya tiada error masa push fail melalui termux.
+5. Sentiasa semak fail yang diperlukan dan minta pengguna bagi fail jika tiada dengan memberikan arahan termux salin fail ke folder download telefon.
+6. Jika kerja jana fail terlalu panjang sentiasa guna cara jana berfasa dan maklumkan kepada pengguna, semasa kerja berfasa jangan jana fail dari fasa sebelumnya kecuali jika ada fail perlu diubah.
+7. Sentiasa rekod senarai kerja yang sudah dilaksanakan, yang sedang dilaksanakan dan yang dalam perancangan untuk dilaksanakan (dalam docs/status.txt).
+8. Semak jika app ada butang update manual dalam app yang download update terus menerus walau skrin off dan auto install update selepas download dan elakkan install freeze.

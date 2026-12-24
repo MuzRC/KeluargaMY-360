@@ -1,0 +1,41 @@
+================================================================
+STATUS & REKOD KERJA — KeluargaMY-360
+Kemaskini Terakhir: 2026-12-25 (Fasa 1A)
+================================================================
+
+[SUDAH DILAKSANAKAN]
+- Audit lengkap fail utama projek: AndroidManifest.xml, app/build.gradle.kts, file_paths.xml, README.md, version.json, .github/workflows/build-apk.yml, KeluargaApp.kt, MainActivity.kt, AppNavigation.kt, MainDashboardScreen.kt, ApkUpdateInstaller.kt, AppUpdateHelper.kt, UpdateChecker.kt, PermissionHelper.kt, BatteryHelper.kt, NotificationSoundHelper.kt.
+- Penjanaan README.md lengkap berdasarkan fail sebenar projek.
+- Pembersihan fail sementara handoff.txt di root repo.
+- Pemecahan PANDUAN_HANDOFF_AI.txt kepada 3 fail tersusun dalam folder docs/ (docs/handoff.txt, docs/status.txt, docs/struktur.txt).
+- Fasa 1A (Enjin Kemas Kini Tahan Skrin Mati, Anti-Install Freeze & Penyatuan Semakan Versi):
+  * AndroidManifest.xml: Daftar penerima statik ApkDownloadCompleteReceiver untuk android.intent.action.DOWNLOAD_COMPLETE (android:exported="true").
+  * NotificationSoundHelper.kt: Tambah saluran notifikasi ke-4 (keluargamy360_update, IMPORTANCE_HIGH) untuk makluman kemas kini sedia dipasang.
+  * ApkDownloadCompleteReceiver.kt (baharu): Penerima statik dengan goAsync() supaya muat turun siap ketika skrin mati / proses dimatikan sistem tetap disahkan dan dicetuskan dengan selamat di luar Main thread.
+  * ApkUpdateInstaller.kt:
+    - Semua polling DownloadManager, I/O fail, dan pengesahan APK dipindahkan ke Dispatchers.IO (elak sekat Main thread / ANR / install freeze).
+    - Simpan state muat turun aktif (downloadId, laluan APK, versi, nama fail) secara kekal dalam SharedPreferences supaya tahan skrin mati & proses terbunuh.
+    - Tambah kunci tunggal (single-launch guard + tempoh bertenang) bagi mengelak pemasang dilancar dua kali serentak.
+    - Tambah pengesahan integriti APK (saiz fail, kepala ZIP PK, getPackageArchiveInfo & padanan packageName) sebelum pemasang dibuka.
+    - Kendali STATUS_PAUSED / STATUS_FAILED dengan mesej punca sebenar (COLUMN_REASON) serta fungsi cancelActiveDownload().
+    - Sokong keselamatan BAL Android 10-15: auto-lancar pemasang jika app di latar depan & skrin menyala; jika skrin mati atau app di latar belakang, papar notifikasi berkeutamaan tinggi (ketik terus pasang) dan tanda pending auto-install apabila app dibuka semula.
+  * AppUpdateHelper.kt: Utamakan semakan version.json (bebas had kadar API GitHub, semak versionCode + latestVersion) dengan sandaran automatik GitHub Releases API.
+  * UpdateChecker.kt: Disatukan untuk mewakilkan semakan kepada AppUpdateHelper.kt (tiada kod bertindih, kekal serasi dengan AppNavigation.kt).
+
+[SEDANG DILAKSANAKAN]
+- Menunggu pengguna mengekstrak zip Fasa 1A, memadam PANDUAN_HANDOFF_AI.txt lama di root, dan push ke GitHub melalui Termux.
+- Sedia untuk menjana Fasa 1B sebaik pengguna memberi arahan.
+
+[DALAM PERANCANGAN]
+- Fasa 1B (Integrasi UI & Kitaran Hayat Aplikasi — tidak mengulang fail Fasa 1A):
+  * KeluargaApp.kt: Segerakkan status muat turun tertangguh semasa aplikasi dimulakan.
+  * MainActivity.kt: Segerakkan muat turun tertangguh pada onResume(), dan kendalikan intent notifikasi kemas kini terus ke pemasang (dengan semakan canInstallPackages).
+  * AppNavigation.kt: Tukar dialog semakan automatik semasa buka app daripada membuka pelayar (ACTION_VIEW) supaya terus menggunakan enjin ApkUpdateInstaller yang sama (tahan skrin mati, bar kemajuan, anti-freeze).
+  * MainDashboardScreen.kt: Kekalkan petunjuk status muat turun / sedia pasang pada kad 'Versi Aplikasi' di Tab Tetapan walaupun pengguna menekan 'Sembunyi', papar mesej STATUS_PAUSED, dan tambah butang 'Batal Muat Turun'.
+
+----------------------------------------------------------------
+[HASIL AUDIT RINGKAS — ARAHAN #8 (KEMAS KINI MANUAL & AUTO)]
+- Butang update manual: ADA di Tab Tetapan -> Kad 'Versi Aplikasi' -> butang 'Semak Kemas Kini' (memanggil AppUpdateHelper.kt).
+- Semakan auto semasa buka app: ADA di AppNavigation.kt (memanggil UpdateChecker.checkForUpdate()), kini sudah disatukan logik semakannya di Fasa 1A dan UI akan disatukan ke ApkUpdateInstaller pada Fasa 1B.
+- Ketidakselarasan versi: Disahkan normal untuk build tempatan kerana .github/workflows/build-apk.yml menyuntik versionName & versionCode dinamik ke app/build.gradle.kts serta menjana version.json secara automatik semasa build release.
+- Status Fasa 1A: Enjin muat turun berterusan skrin mati, penerima statik DOWNLOAD_COMPLETE, pengesahan integriti APK, anti-freeze (IO thread + single-launch guard), kawalan STATUS_PAUSED/Batal, dan notifikasi BAL Android 10-15 telah siap dijana.

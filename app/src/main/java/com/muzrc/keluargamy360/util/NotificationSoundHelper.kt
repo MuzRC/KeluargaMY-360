@@ -14,6 +14,8 @@ import com.muzrc.keluargamy360.R
 
 object NotificationSoundHelper {
 
+    const val CHANNEL_UPDATE_ID = "keluargamy360_update"
+
     private const val PREFS_NAME = "keluargamy360_notif_sound_prefs"
     private const val KEY_GEOFENCE_URI = "geofence_sound_uri"
     private const val KEY_GEOFENCE_LABEL = "geofence_sound_label"
@@ -119,6 +121,21 @@ object NotificationSoundHelper {
         ensureAllChannels(context)
     }
 
+    fun ensureUpdateChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val updateChannel = NotificationChannel(
+            CHANNEL_UPDATE_ID,
+            "Kemas Kini Aplikasi",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Makluman apabila fail kemas kini aplikasi selesai dimuat turun dan sedia dipasang."
+            setShowBadge(true)
+            enableVibration(true)
+        }
+        manager.createNotificationChannel(updateChannel)
+    }
+
     fun ensureAllChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -184,6 +201,9 @@ object NotificationSoundHelper {
         manager.createNotificationChannel(trackingChannel)
         manager.createNotificationChannel(geofenceChannel)
         manager.createNotificationChannel(sosChannel)
+
+        // 4. Saluran Kemas Kini Aplikasi (Notifikasi siap pasang)
+        ensureUpdateChannel(context)
     }
 
     fun openSystemChannelSettings(context: Context, channelId: String) {
