@@ -1,6 +1,6 @@
 {
-  "latestVersion": "2.2.0",
-  "versionCode": 220,
-  "releaseNotes": "- Prestasi aplikasi kini lebih lancar dan pantas.\n- Masalah penggunaan bateri yang tinggi telah diatasi.\n- Peningkatan kestabilan sistem untuk pengalaman penggunaan yang lebih baik.",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.2.0/KeluargaMY360-v2.2.0-signed.apk"
+  "latestVersion": "2.2.6",
+  "versionCode": 226,
+  "releaseNotes": "- Proses kemas kini aplikasi kini lebih lancar dan tidak terganggu walaupun skrin telefon terpadam semasa memuat turun.\n- Memperbaiki masalah aplikasi menjadi perlahan atau membeku ketika kemas kini berjalan.\n- Paparan dan reka bentuk untuk proses kemas kini telah dipertingkatkan agar lebih mudah digunakan.",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.2.6/KeluargaMY360-v2.2.6-signed.apk"
 }
