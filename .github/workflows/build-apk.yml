@@ -1,7 +1,20 @@
 name: Build KeluargaMY360 Release APK
 
 on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'version.json'
+      - 'docs/**'
+      - 'README.md'
+      - '**/*.md'
+      - '**/*.txt'
   workflow_dispatch:
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -145,18 +158,25 @@ jobs:
               f.write(f"{ai_summary}\n")
           EOF
 
-      # 3. Setup Java JDK 21
-      - name: 3. Setup Java JDK 21
+      # 3. Setup Java JDK 21 & Gradle Cache
+      - name: 3. Setup Java JDK 21 & Gradle Cache
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
           java-version: '21'
+          cache: 'gradle'
 
-      # 4. Jana google-services.json daripada GitHub Secrets
+      # 4. Jana google-services.json daripada GitHub Secrets secara selamat
       - name: 4. Sediakan Konfigurasi Firebase
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           mkdir -p app
-          echo '${{ secrets.GOOGLE_SERVICES_JSON }}' > app/google-services.json
+          if [ -z "$GOOGLE_SERVICES_JSON" ]; then
+            echo "RALAT: Secret GOOGLE_SERVICES_JSON kosong!"
+            exit 1
+          fi
+          printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
 
       # 5. Suntik Versi Dinamik ke dalam app/build.gradle.kts
       - name: 5. Kemas Kini Versi dalam Gradle
@@ -166,6 +186,7 @@ jobs:
             echo "Mengemas kini versi ke $APP_VERSION (code: $VERSION_CODE)..."
             sed -i "s/versionCode = [0-9]*/versionCode = $VERSION_CODE/g" "$GRADLE_FILE"
             sed -i "s/versionName = \".*\"/versionName = \"$APP_VERSION\"/g" "$GRADLE_FILE"
+            grep -E "versionCode|versionName" "$GRADLE_FILE"
           fi
 
       # 6. Jana Gradle Wrapper jika belum ada & Beri Kebenaran
@@ -176,37 +197,47 @@ jobs:
           fi
           chmod +x gradlew
 
-      # 7. Compile Release APK
+      # 7. Compile Release APK (R8 Minify & Resource Shrinking Aktif)
       - name: 7. Compile Release APK
         run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       # 8. Zipalign & Tandatangan APK
       - name: 8. Zipalign & Sign APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          trap 'rm -f release.keystore app/google-services.json' EXIT
           APK_DIR="app/build/outputs/apk/release"
 
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > release.keystore
 
-          BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           echo "Build-Tools Digunakan: $BUILD_TOOLS"
 
-          UNSIGNED_APK=$(find $APK_DIR -name "*unsigned.apk" -o -name "*-release.apk" | head -n 1)
+          UNSIGNED_APK=$(find "$APK_DIR" -maxdepth 1 \( -name "*unsigned.apk" -o -name "*-release.apk" \) | head -n 1)
+          if [ -z "$UNSIGNED_APK" ] || [ ! -f "$UNSIGNED_APK" ]; then
+            echo "RALAT: Fail APK release tidak dijumpai dalam $APK_DIR"
+            exit 1
+          fi
 
-          $BUILD_TOOLS/zipalign -v -p 4 "$UNSIGNED_APK" "$APK_DIR/aligned.apk"
+          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" "$APK_DIR/aligned.apk"
 
           FINAL_APK_NAME="KeluargaMY360-v${APP_VERSION}-signed.apk"
 
-          $BUILD_TOOLS/apksigner sign --ks release.keystore \
-            --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
-            --ks-pass pass:"${{ secrets.STORE_PASSWORD }}" \
-            --key-pass pass:"${{ secrets.KEY_PASSWORD }}" \
+          "$BUILD_TOOLS/apksigner" sign --ks release.keystore \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$STORE_PASSWORD" \
+            --key-pass "pass:$KEY_PASSWORD" \
             --out "$APK_DIR/$FINAL_APK_NAME" \
             "$APK_DIR/aligned.apk"
 
-          $BUILD_TOOLS/apksigner verify --verbose "$APK_DIR/$FINAL_APK_NAME"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK_DIR/$FINAL_APK_NAME"
 
           echo "SIGNED_APK_PATH=$APK_DIR/$FINAL_APK_NAME" >> "$GITHUB_ENV"
-          rm -f release.keystore "$APK_DIR/aligned.apk" app/google-services.json
+          rm -f "$APK_DIR/aligned.apk"
 
       # 9. Muat Naik ke GitHub Releases
       - name: 9. Cipta GitHub Release
@@ -220,7 +251,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # 10. Kemaskini & Push version.json Secara Automatik ke Repo
+      # 10. Kemaskini & Push version.json Secara Automatik ke Repo (Selamat Rebase)
       - name: 10. Kemaskini version.json di GitHub
         run: |
           python3 - << 'EOF'
@@ -247,18 +278,26 @@ jobs:
               f.write("\n")
           EOF
 
+          # Pulihkan fail build.gradle.kts & bersihkan fail sementara supaya git pull --rebase tidak gagal
+          rm -f clean_notes.txt release_notes.md app/google-services.json release.keystore
+          git checkout -- app/build.gradle.kts
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add version.json
           if ! git diff --staged --quiet; then
             git commit -m "chore: kemaskini version.json ke v${APP_VERSION} (build ${VERSION_CODE}) [skip ci]"
-            git push origin HEAD:${{ github.ref_name }}
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
           fi
 
-      # 11. Simpan ke Actions Artifacts
-      - name: 11. Simpan ke Artifacts
+      # 11. Simpan APK & R8 Mapping ke Artifacts
+      - name: 11. Simpan APK & R8 Mapping ke Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: KeluargaMY360-v${{ env.APP_VERSION }}-APK
-          path: ${{ env.SIGNED_APK_PATH }}
+          path: |
+            ${{ env.SIGNED_APK_PATH }}
+            app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
           retention-days: 14

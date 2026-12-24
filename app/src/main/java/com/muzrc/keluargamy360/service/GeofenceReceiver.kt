@@ -1,12 +1,9 @@
 package com.muzrc.keluargamy360.service
 
-import android.Manifest
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.google.android.gms.location.Geofence
@@ -15,7 +12,9 @@ import com.google.firebase.auth.FirebaseAuth
 import com.muzrc.keluargamy360.MainActivity
 import com.muzrc.keluargamy360.data.local.SecureStorage
 import com.muzrc.keluargamy360.data.repository.LocationRepository
+import com.muzrc.keluargamy360.util.AppDiagnosticLogHelper
 import com.muzrc.keluargamy360.util.NotificationSoundHelper
+import com.muzrc.keluargamy360.util.PermissionHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -32,76 +31,124 @@ class GeofenceReceiver : BroadcastReceiver() {
             transition != Geofence.GEOFENCE_TRANSITION_EXIT
         ) return
 
-        val isEnter = transition == Geofence.GEOFENCE_TRANSITION_ENTER
         val triggeringGeofences = geofencingEvent.triggeringGeofences ?: return
-        val secureStorage = SecureStorage(context)
-        val locationRepo = LocationRepository(secureStorage)
-        val userName = FirebaseAuth.getInstance().currentUser?.displayName?.takeIf { it.isNotBlank() }
-            ?: secureStorage.getCachedUserName()
-            ?: "Ahli Keluarga"
-        val cooldownPrefs = context.getSharedPreferences("keluargamy360_geofence_cooldown", Context.MODE_PRIVATE)
-        val statePrefs = context.getSharedPreferences("keluargamy360_zone_state", Context.MODE_PRIVATE)
-        val now = System.currentTimeMillis()
+        if (triggeringGeofences.isEmpty()) return
 
-        val familyPlaces = secureStorage.getFamilyPlaces()
-        val pendingFamilyAlerts = mutableListOf<String>()
+        val isEnter = transition == Geofence.GEOFENCE_TRANSITION_ENTER
+        val requestIds = triggeringGeofences.mapNotNull { it.requestId?.takeIf { id -> id.isNotBlank() } }
+        if (requestIds.isEmpty()) return
 
-        for (geofence in triggeringGeofences) {
-            val placeName = geofence.requestId
-            val familyPlace = familyPlaces.find { it.name == placeName } ?: continue
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
 
-            val eventKey = "${placeName}_$transition"
-            val lastTriggered = cooldownPrefs.getLong(eventKey, 0L)
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val secureStorage = try {
+                    SecureStorage(appContext)
+                } catch (e: Exception) {
+                    AppDiagnosticLogHelper.logServiceLifecycle(
+                        context = appContext,
+                        eventTitle = "GeofenceReceiver: Gagal Akses Storan Selamat",
+                        extraDetail = e.message ?: e.javaClass.simpleName
+                    )
+                    return@launch
+                }
 
-            // Penampan masa 10 minit (600,000 ms) untuk elak rekod berulang di sempadan zon
-            if (now - lastTriggered < 600_000L) continue
-            cooldownPrefs.edit().putLong(eventKey, now).apply()
+                val locationRepo = LocationRepository(secureStorage)
+                val userName = FirebaseAuth.getInstance().currentUser?.displayName
+                    ?.takeIf { it.isNotBlank() }
+                    ?: secureStorage.getCachedUserName()?.takeIf { it.isNotBlank() }
+                    ?: "Ahli Keluarga"
+                val cooldownPrefs = appContext.getSharedPreferences("keluargamy360_geofence_cooldown", Context.MODE_PRIVATE)
+                val statePrefs = appContext.getSharedPreferences("keluargamy360_zone_state", Context.MODE_PRIVATE)
+                val now = System.currentTimeMillis()
 
-            val localMsg = if (isEnter) {
-                "Anda telah tiba di zon selamat: $placeName."
-            } else {
-                "Anda telah keluar dari zon selamat: $placeName."
-            }
-            val familyMsg = if (isEnter) {
-                "[MASUK] $userName telah tiba di zon selamat: $placeName."
-            } else {
-                "[KELUAR] $userName telah keluar dari zon selamat: $placeName."
-            }
+                val familyPlaces = secureStorage.getFamilyPlaces()
+                val pendingFamilyAlerts = mutableListOf<String>()
 
-            showGeofenceNotification(context, "Kemas Kini Zon: $placeName", localMsg)
-            statePrefs.edit().putBoolean("inside_${familyPlace.placeId}", isEnter).apply()
-            pendingFamilyAlerts.add(familyMsg)
-        }
+                for (reqId in requestIds) {
+                    val familyPlace = familyPlaces.find {
+                        it.placeId == reqId || it.name == reqId
+                    } ?: continue
 
-        if (pendingFamilyAlerts.isNotEmpty()) {
-            val pendingResult = goAsync()
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    for (msg in pendingFamilyAlerts) {
-                        withTimeoutOrNull(4500L) {
-                            locationRepo.postFamilyAlert(type = "GEOFENCE", message = msg)
-                        }
+                    val stateKey = "inside_${familyPlace.placeId}"
+                    val hasState = statePrefs.contains(stateKey)
+                    val wasInside = statePrefs.getBoolean(stateKey, false)
+
+                    // Elak amaran berganda jika status zon tidak berubah (cth: siaran ulangan sistem)
+                    if (hasState && wasInside == isEnter) continue
+
+                    val eventKey = "${familyPlace.name}_$transition"
+                    val lastTriggered = cooldownPrefs.getLong(eventKey, 0L)
+
+                    // Penampan masa 10 minit (600,000 ms) untuk elak rekod berulang di sempadan zon
+                    if (now - lastTriggered < 600_000L) {
+                        statePrefs.edit().putBoolean(stateKey, isEnter).apply()
+                        continue
                     }
-                } finally {
+
+                    cooldownPrefs.edit().putLong(eventKey, now).apply()
+                    statePrefs.edit().putBoolean(stateKey, isEnter).apply()
+
+                    val placeName = familyPlace.name
+                    val localMsg = if (isEnter) {
+                        "Anda telah tiba di zon selamat: $placeName."
+                    } else {
+                        "Anda telah keluar dari zon selamat: $placeName."
+                    }
+                    val familyMsg = if (isEnter) {
+                        "[MASUK] $userName telah tiba di zon selamat: $placeName."
+                    } else {
+                        "[KELUAR] $userName telah keluar dari zon selamat: $placeName."
+                    }
+
+                    showGeofenceNotification(appContext, "Kemas Kini Zon: $placeName", localMsg)
+                    pendingFamilyAlerts.add(familyMsg)
+                }
+
+                if (pendingFamilyAlerts.isNotEmpty()) {
+                    // Had jumlah masa keseluruhan 7.5s supaya tidak pernah melepasi had ANR 10s goAsync()
+                    val finishedAll = withTimeoutOrNull(7_500L) {
+                        for (msg in pendingFamilyAlerts) {
+                            val res = locationRepo.postFamilyAlert(type = "GEOFENCE", message = msg)
+                            if (res.isFailure) {
+                                AppDiagnosticLogHelper.logSyncIssue(
+                                    context = appContext,
+                                    operation = "Amaran Zon Selamat",
+                                    reason = res.exceptionOrNull()?.message ?: "Gagal muat naik amaran zon"
+                                )
+                            }
+                        }
+                        true
+                    }
+                    if (finishedAll == null) {
+                        AppDiagnosticLogHelper.logSyncIssue(
+                            context = appContext,
+                            operation = "Amaran Zon Selamat",
+                            reason = "Tamat tempoh (7.5s) semasa menghantar makluman zon"
+                        )
+                    }
+                }
+            } finally {
+                try {
                     pendingResult.finish()
+                } catch (_: Exception) {
                 }
             }
         }
     }
 
     private fun showGeofenceNotification(context: Context, title: String, body: String) {
-        if (ActivityCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) return
+        if (!PermissionHelper.hasNotificationPermission(context)) return
 
-        val openIntent = Intent(context, MainActivity::class.java)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val pendingIntent = PendingIntent.getActivity(
             context,
             title.hashCode(),
             openIntent,
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val soundUri = NotificationSoundHelper.getGeofenceSoundUri(context)
@@ -120,6 +167,9 @@ class GeofenceReceiver : BroadcastReceiver() {
         }
         val notification = builder.build()
 
-        NotificationManagerCompat.from(context).notify(title.hashCode(), notification)
+        try {
+            NotificationManagerCompat.from(context).notify(title.hashCode(), notification)
+        } catch (_: SecurityException) {
+        }
     }
 }

@@ -15,6 +15,7 @@ import com.muzrc.keluargamy360.R
 object NotificationSoundHelper {
 
     const val CHANNEL_UPDATE_ID = "keluargamy360_update"
+    const val CHANNEL_SAFETY_ALERT_ID = "keluargamy360_safety_alerts"
 
     private const val PREFS_NAME = "keluargamy360_notif_sound_prefs"
     private const val KEY_GEOFENCE_URI = "geofence_sound_uri"
@@ -136,6 +137,28 @@ object NotificationSoundHelper {
         manager.createNotificationChannel(updateChannel)
     }
 
+    fun ensureSafetyAlertChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val attrs = AudioAttributes.Builder()
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .build()
+        val safetyChannel = NotificationChannel(
+            CHANNEL_SAFETY_ALERT_ID,
+            "Amaran Keselamatan Perjalanan",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Makluman penting semasa perjalanan seperti semakan berhenti lama di luar zon selamat."
+            setShowBadge(true)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 250, 150, 250)
+            setSound(defaultUri, attrs)
+        }
+        manager.createNotificationChannel(safetyChannel)
+    }
+
     fun ensureAllChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -204,6 +227,9 @@ object NotificationSoundHelper {
 
         // 4. Saluran Kemas Kini Aplikasi (Notifikasi siap pasang)
         ensureUpdateChannel(context)
+
+        // 5. Saluran Amaran Keselamatan Perjalanan (Heads-up untuk pemandu)
+        ensureSafetyAlertChannel(context)
     }
 
     fun openSystemChannelSettings(context: Context, channelId: String) {

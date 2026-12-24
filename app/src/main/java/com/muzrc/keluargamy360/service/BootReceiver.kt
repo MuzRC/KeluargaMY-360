@@ -1,15 +1,15 @@
 package com.muzrc.keluargamy360.service
 
-import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.core.content.ContextCompat
 import com.muzrc.keluargamy360.data.local.SecureStorage
+import com.muzrc.keluargamy360.util.ApkUpdateInstaller
 import com.muzrc.keluargamy360.util.AppDiagnosticLogHelper
 import com.muzrc.keluargamy360.util.PermissionHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class BootReceiver : BroadcastReceiver() {
 
@@ -23,46 +23,73 @@ class BootReceiver : BroadcastReceiver() {
         )
         if (action !in validActions) return
 
+        val appContext = context.applicationContext
         val triggerLabel = when (action) {
             Intent.ACTION_MY_PACKAGE_REPLACED -> "Selepas Kemas Kini APK"
             Intent.ACTION_BOOT_COMPLETED -> "Telefon Dihidupkan Semula (Boot)"
             else -> "QuickBoot PowerOn"
         }
 
-        val secureStorage = SecureStorage(context)
-        val hasSession = !secureStorage.getFamilyId().isNullOrBlank()
-        val isTrackingOn = secureStorage.isTrackingEnabled()
-        val hasLocationPerm = PermissionHelper.hasFineLocation(context)
-        val hasBackgroundLocationPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.ACCESS_BACKGROUND_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            true
-        }
-
-        if (hasSession && isTrackingOn && hasLocationPerm && hasBackgroundLocationPerm) {
-            AppDiagnosticLogHelper.logServiceLifecycle(
-                context = context,
-                eventTitle = "BootReceiver: Menghidupkan Semula Servis GPS",
-                extraDetail = "Pencetus: $triggerLabel"
-            )
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
             try {
-                LocationTrackingService.start(context)
-            } catch (e: Exception) {
-                AppDiagnosticLogHelper.logServiceLifecycle(
-                    context = context,
-                    eventTitle = "BootReceiver: Gagal Memulakan Servis",
-                    extraDetail = "Ralat: ${e.message ?: "Sekatan latar belakang OEM"}"
-                )
+                // Bersihkan fail APK kemas kini lama & notifikasi sebaik kemas kini selesai dipasang
+                if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                    runCatching {
+                        ApkUpdateInstaller.syncPendingDownload(
+                            context = appContext,
+                            autoLaunchIfReady = false,
+                            isForegroundContext = false
+                        )
+                    }
+                }
+
+                val secureStorage = try {
+                    SecureStorage(appContext)
+                } catch (e: Exception) {
+                    AppDiagnosticLogHelper.logServiceLifecycle(
+                        context = appContext,
+                        eventTitle = "BootReceiver: Storan Terkunci Belum Bersedia",
+                        extraDetail = "Pencetus: $triggerLabel | Ralat: ${e.message ?: e.javaClass.simpleName}"
+                    )
+                    return@launch
+                }
+
+                val hasFamilyId = !secureStorage.getFamilyId().isNullOrBlank()
+                val hasMasterKey = !secureStorage.getFamilyMasterKey().isNullOrBlank()
+                val hasSession = hasFamilyId && hasMasterKey
+                val isTrackingOn = secureStorage.isTrackingEnabled()
+                val hasLocationPerm = PermissionHelper.hasFineLocation(appContext)
+                val hasBackgroundLocationPerm = PermissionHelper.hasBackgroundLocation(appContext)
+
+                if (hasSession && isTrackingOn && hasLocationPerm && hasBackgroundLocationPerm) {
+                    AppDiagnosticLogHelper.logServiceLifecycle(
+                        context = appContext,
+                        eventTitle = "BootReceiver: Menghidupkan Semula Servis GPS",
+                        extraDetail = "Pencetus: $triggerLabel"
+                    )
+                    try {
+                        LocationTrackingService.start(appContext)
+                    } catch (e: Exception) {
+                        AppDiagnosticLogHelper.logServiceLifecycle(
+                            context = appContext,
+                            eventTitle = "BootReceiver: Gagal Memulakan Servis",
+                            extraDetail = "Ralat: ${e.message ?: "Sekatan latar belakang OEM"}"
+                        )
+                    }
+                } else {
+                    AppDiagnosticLogHelper.logServiceLifecycle(
+                        context = appContext,
+                        eventTitle = "BootReceiver: Servis Tidak Dimulakan",
+                        extraDetail = "Pencetus: $triggerLabel | Sesi: $hasSession (Kunci: $hasMasterKey) | Tracking: $isTrackingOn | FineGPS: $hasLocationPerm | BgGPS: $hasBackgroundLocationPerm"
+                    )
+                }
+            } finally {
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {
+                }
             }
-        } else {
-            AppDiagnosticLogHelper.logServiceLifecycle(
-                context = context,
-                eventTitle = "BootReceiver: Servis Tidak Dimulakan",
-                extraDetail = "Pencetus: $triggerLabel | Sesi: $hasSession | Tracking: $isTrackingOn | FineGPS: $hasLocationPerm | BgGPS: $hasBackgroundLocationPerm"
-            )
         }
     }
 }

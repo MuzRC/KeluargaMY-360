@@ -3,9 +3,12 @@ package com.muzrc.keluargamy360.util
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 data class QueuedRoutePoint(
     val uid: String,
@@ -31,8 +34,19 @@ object OfflineRouteQueueHelper {
                 ?: return false
             val network = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (!hasInternet) return false
+
+            val notSuspended = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            } else {
+                true
+            }
+            if (!notSuspended) return false
+
+            // Sesetengah peranti Android menggugurkan flag VALIDATED apabila VPN aktif
+            val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            isVpn || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         } catch (_: Exception) {
             false
         }
@@ -46,14 +60,14 @@ object OfflineRouteQueueHelper {
         longitude: Double,
         timestamp: Long
     ) {
-        if (!latitude.isFinite() || !longitude.isFinite()) return
+        if (uid.isBlank() || familyId.isBlank() || !latitude.isFinite() || !longitude.isFinite()) return
         synchronized(lock) {
             try {
                 val cutoff = System.currentTimeMillis() - MAX_AGE_MS
                 val (items, _) = loadValidItemsLocked(context, cutoff)
 
-                // Elak duplikasi cap masa yang sama
-                if (items.any { it.timestamp == timestamp && it.uid == uid }) return
+                // Elak duplikasi cap masa yang sama bagi ahli & keluarga yang sama
+                if (items.any { it.timestamp == timestamp && it.uid == uid && it.familyId == familyId }) return
 
                 items.add(
                     QueuedRoutePoint(
@@ -110,6 +124,30 @@ object OfflineRouteQueueHelper {
         }
     }
 
+    fun removeUploadedTimestamps(
+        context: Context,
+        uid: String,
+        familyId: String,
+        uploadedTimestamps: Set<Long>
+    ) {
+        if (uploadedTimestamps.isEmpty()) return
+        synchronized(lock) {
+            try {
+                val cutoff = System.currentTimeMillis() - MAX_AGE_MS
+                val (current, didPruneExpired) = loadValidItemsLocked(context, cutoff)
+                val beforeSize = current.size
+                val remaining = current.filterNot {
+                    it.uid == uid && it.familyId == familyId && it.timestamp in uploadedTimestamps
+                }.toMutableList()
+                if (didPruneExpired || remaining.size != beforeSize) {
+                    cachedItems = remaining
+                    saveItemsLocked(context, remaining)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun loadValidItemsLocked(
         context: Context,
         cutoffMs: Long
@@ -130,28 +168,37 @@ object OfflineRouteQueueHelper {
         val file = File(context.filesDir, QUEUE_FILE_NAME)
         if (!file.exists()) return mutableListOf()
 
-        val raw = file.readText()
-        if (raw.isBlank()) return mutableListOf()
+        return try {
+            val raw = file.readText()
+            if (raw.isBlank()) return mutableListOf()
 
-        val arr = JSONArray(raw)
-        val result = mutableListOf<QueuedRoutePoint>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val ts = obj.optLong("timestamp", 0L)
-            val uid = obj.optString("uid", "")
-            val familyId = obj.optString("familyId", "")
-            val lat = obj.optDouble("latitude", Double.NaN)
-            val lng = obj.optDouble("longitude", Double.NaN)
-            if (uid.isNotBlank() && familyId.isNotBlank() && lat.isFinite() && lng.isFinite()) {
-                result.add(QueuedRoutePoint(uid, familyId, lat, lng, ts))
+            val arr = JSONArray(raw)
+            val result = mutableListOf<QueuedRoutePoint>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val ts = obj.optLong("timestamp", 0L)
+                val uid = obj.optString("uid", "")
+                val familyId = obj.optString("familyId", "")
+                val lat = obj.optDouble("latitude", Double.NaN)
+                val lng = obj.optDouble("longitude", Double.NaN)
+                if (uid.isNotBlank() && familyId.isNotBlank() && lat.isFinite() && lng.isFinite()) {
+                    result.add(QueuedRoutePoint(uid, familyId, lat, lng, ts))
+                }
             }
+            result
+        } catch (_: Exception) {
+            // Pemulihan automatik: padam fail JSON rosak supaya barisan luar talian tidak mati kekal
+            runCatching { file.delete() }
+            runCatching { File(context.filesDir, "$QUEUE_FILE_NAME.tmp").delete() }
+            mutableListOf()
         }
-        return result
     }
 
     private fun saveItemsLocked(context: Context, items: List<QueuedRoutePoint>) {
-        val file = File(context.filesDir, QUEUE_FILE_NAME)
-        val tmpFile = File(context.filesDir, "$QUEUE_FILE_NAME.tmp")
+        val dir = context.filesDir
+        if (!dir.exists()) dir.mkdirs()
+        val file = File(dir, QUEUE_FILE_NAME)
+        val tmpFile = File(dir, "$QUEUE_FILE_NAME.tmp")
 
         if (items.isEmpty()) {
             if (file.exists()) file.delete()
@@ -175,9 +222,25 @@ object OfflineRouteQueueHelper {
         val serialized = arr.toString()
         // Penulisan atomik melalui fail sementara supaya tidak rosak jika aplikasi terhenti tiba-tiba
         tmpFile.writeText(serialized)
-        if (!tmpFile.renameTo(file)) {
+        val moved = try {
+            Files.move(
+                tmpFile.toPath(),
+                file.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+            true
+        } catch (_: Exception) {
+            try {
+                Files.move(tmpFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                true
+            } catch (_: Exception) {
+                tmpFile.renameTo(file)
+            }
+        }
+        if (!moved) {
             file.writeText(serialized)
-            tmpFile.delete()
+            runCatching { tmpFile.delete() }
         }
     }
 }

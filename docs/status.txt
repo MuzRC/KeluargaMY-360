@@ -1,35 +1,32 @@
 ================================================================
 STATUS & REKOD KERJA — KeluargaMY-360
-Kemaskini Terakhir: 2026-12-25 (Fasa 1B + Hotfix 1A)
+Kemaskini Terakhir: 2026-12-25 (Fasa 2C — Fasa 2 Lengkap)
 ================================================================
 
 [SUDAH DILAKSANAKAN]
-- Audit lengkap 16 fail utama projek termasuk sistem kemas kini, manifest, saluran notifikasi, navigasi, dan workflow CI/CD.
-- Penjanaan README.md lengkap berdasarkan fail sebenar projek.
-- Pembersihan fail sementara handoff.txt di root repo serta pemecahan PANDUAN_HANDOFF_AI.txt kepada 3 fail dalam folder docs/ (docs/handoff.txt, docs/status.txt, docs/struktur.txt).
-- Fasa 1A (Enjin Kemas Kini Tahan Skrin Mati, Anti-Install Freeze & Penyatuan Semakan Versi):
-  * AndroidManifest.xml: Penerima statik ApkDownloadCompleteReceiver untuk android.intent.action.DOWNLOAD_COMPLETE.
-  * NotificationSoundHelper.kt: Saluran notifikasi ke-4 (keluargamy360_update, IMPORTANCE_HIGH).
-  * ApkDownloadCompleteReceiver.kt (baharu): Penerima statik dengan goAsync() di luar Main thread.
-  * UpdateChecker.kt: Disatukan mewakilkan semakan kepada AppUpdateHelper.kt.
-- Fasa 1B + Hotfix 1A (Pembaikan Kompilasi & Integrasi Penuh UI / Kitaran Hayat):
-  * AppUpdateHelper.kt (Hotfix 1A): Betulkan escape sequence pada formatReleaseNotes (\r\n, \n, Regex \\s) yang menyebabkan ralat :app:compileReleaseKotlin.
-  * ApkUpdateInstaller.kt (Hotfix 1A + Penambahbaikan): Bersihkan aksara kawalan pada komen, tambah semakan versi APK berbanding BuildConfig.VERSION_CODE supaya fail APK lama dipadam automatik selepas pemasangan berjaya, serta sokong isForegroundContext dan handleInstallIntent() dari MainActivity.
-  * KeluargaApp.kt: Panggil ApkUpdateInstaller.syncPendingDownload() semasa aplikasi bermula untuk menyegerakkan status muat turun tertangguh.
-  * MainActivity.kt: Segerakkan muat turun tertangguh pada onResume() (termasuk auto-lancar pemasang selepas kembali dari skrin mati / tetapan kebenaran) serta kendalikan intent pemasangan pada onCreate/onNewIntent.
-  * AppNavigation.kt: Tukar dialog semakan automatik semasa buka aplikasi daripada melancarkan pelayar (ACTION_VIEW) kepada enjin ApkUpdateInstaller penuh (bar kemajuan, status terjeda, butang Batal/Sembunyi, semakan kebenaran pasang).
-  * MainDashboardScreen.kt: Kemas kini dialog kemas kini (papar sebab STATUS_PAUSED, nota tahan skrin mati, butang Batal & Sembunyi) serta tambah paparan status langsung (kemajuan muat turun, butang Batal Muat Turun, butang Pasang Sekarang, atau ralat) terus pada kad 'Versi Aplikasi' di Tab Tetapan walaupun dialog disembunyikan.
+- Fasa 1 (1A + Hotfix + 1B): Enjin kemas kini APK tahan skrin mati, penerima statik DOWNLOAD_COMPLETE, pengesahan integriti APK, anti-install freeze, notifikasi BAL Android 10-15, integrasi penuh UI (AppNavigation & MainDashboardScreen), serta pecahan panduan AI ke folder docs/. Binaan Release APK Fasa 1 LULUS.
+- Fasa 2A (Servis Penjejakan 24/7, Penerima Statik & Saluran Keselamatan):
+  * AndroidManifest.xml, NotificationSoundHelper.kt, ActivityTransitionReceiver.kt (baharu), LocationTrackingService.kt, BootReceiver.kt, GeofenceReceiver.kt, docs/struktur.txt.
+- Fasa 2B (Repositori Lokasi, Barisan Luar Talian, Diagnostik & Jarak Jalan):
+  * LocationRepository.kt, OfflineRouteQueueHelper.kt, AppDiagnosticLogHelper.kt, RoadDistanceHelper.kt.
+- Fasa 2C (Workflow Auto-Run CI/CD & Optimasi R8/ProGuard/Gradle):
+  * .github/workflows/build-apk.yml:
+    - Tambah pencetus auto-run pada push ke main dengan paths-ignore (version.json, docs/**, README.md, **/*.md, **/*.txt) sambil mengekalkan workflow_dispatch (elak loop binaan bot).
+    - Tambah concurrency (cancel-in-progress: false) supaya binaan berturutan teratur dan tidak bertembung tag/release.
+    - Aktifkan cache: 'gradle' pada setup-java untuk mempercepatkan masa binaan.
+    - Guna pemboleh ubah env selamat + trap pembersihan bagi google-services.json dan release.keystore serta semakan keselamatan kewujudan APK sebelum tandatangan.
+    - Pulihkan app/build.gradle.kts dan bersihkan fail sementara sebelum git pull --rebase & git push version.json pada Langkah 10 (elak ralat unstaged changes / non-fast-forward).
+    - Muat naik sekali fail R8 mapping.txt ke Artifacts (14 hari) bersama APK bertandatangan.
+  * gradle.properties:
+    - Naikkan memori JVM kepada -Xmx4096m -XX:MaxMetaspaceSize=1024m dan aktifkan org.gradle.parallel=true serta org.gradle.caching=true bagi binaan R8 + Compose + MapLibre yang lebih pantas dan stabil.
+  * app/proguard-rules.pro:
+    - Kekalkan R8 Full Mode (sudah aktif melalui isMinifyEnabled/isShrinkResources dalam app/build.gradle.kts), tambah SourceFile + LineNumberTable + -renamesourcefileattribute SourceFile bagi jejak stacktrace bersih, serta tapis log nyahpepijat android.util.Log (v/d/i) dalam binaan release.
 
 [SEDANG DILAKSANAKAN]
-- Menunggu pengguna mengekstrak zip Fasa 1B, push ke GitHub melalui Termux, dan mengesahkan binaan Release APK GitHub Actions berjaya tanpa ralat.
+- Fasa 2A, 2B, dan 2C semuanya telah siap dijana.
+- Menunggu pengguna mengekstrak ketiga-tiga zip mengikut turutan (2A -> 2B -> 2C), pull rebase, dan push sekali gus ke GitHub untuk mencetuskan binaan auto-run Release APK.
 
 [DALAM PERANCANGAN]
-- Ujian lapangan pada peranti Android sebenar bagi sistem kemas kini (muat turun skrin mati, jeda rangkaian, pembatalan, auto-install, dan tiada install freeze).
-- Penambahbaikan atau ciri baharu seterusnya mengikut arahan pengguna selepas binaan Release APK disahkan hijau.
-
-----------------------------------------------------------------
-[HASIL AUDIT RINGKAS — ARAHAN #8 (KEMAS KINI MANUAL & AUTO)]
-- Butang update manual: ADA di Tab Tetapan -> Kad 'Versi Aplikasi' -> butang 'Semak Kemas Kini'.
-- Semakan auto semasa buka app: ADA di AppNavigation.kt, kini disatukan penuh dengan enjin ApkUpdateInstaller (tiada lagi bukaan pelayar untuk fail .apk terus).
-- Muat turun berterusan skrin mati: DILENGKAPKAN melalui DownloadManager sistem + penerima statik ApkDownloadCompleteReceiver + simpanan SharedPreferences + segerak automatik pada KeluargaApp & MainActivity.onResume().
-- Auto-install & elak install freeze: DILENGKAPKAN dengan polling & I/O sepenuhnya di Dispatchers.IO, pengesahan integriti APK (saiz, kepala ZIP PK, getPackageArchiveInfo & padanan packageName), kunci tunggal anti-pelancaran berganda, kawalan STATUS_PAUSED + butang Batal, serta notifikasi berkeutamaan tinggi untuk keselamatan BAL Android 10-15.
+- Fasa 3: Audit & pembaikan Keselamatan Data & Peraturan Firebase (firestore.rules, CryptoHelper.kt, SecureStorage.kt, AuthRepository.kt, FamilyRepository.kt).
+- Fasa 4: Audit & pembaikan Kecemasan SOS & Deringan Peranti (MyFirebaseMessagingService.kt, DeviceRingerHelper.kt, CrashAlertBus.kt).
+- Fasa 5: Audit & pembaikan Prestasi Peta, Pendaftaran Semula Geofence & Pengalaman UI (MapScreen.kt, MapViewModel.kt, MapMarkerHelper.kt, MemberCard.kt, PlacesScreen.kt).

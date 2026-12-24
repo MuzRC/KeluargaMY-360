@@ -74,6 +74,12 @@
             android:enabled="true"
             android:exported="false" />
 
+        <!-- Penerima Eksplisit Activity Recognition (Patuh Syarat PendingIntent Android 14/15) -->
+        <receiver
+            android:name=".service.ActivityTransitionReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- Penerima Statik Muat Turun APK Selesai (Tahan Skrin Mati / Proses Terbunuh) -->
         <receiver
             android:name=".service.ApkDownloadCompleteReceiver"

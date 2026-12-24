@@ -17,6 +17,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
@@ -50,6 +51,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -67,9 +69,22 @@ class LocationTrackingService : Service(), SensorEventListener {
         STATIONARY_LOW_BATTERY  // Berhenti > 2 minit + Bateri < 20%: Tidur dalam 4 minit
     }
 
+    private data class PendingLiveUpload(
+        val latitude: Double,
+        val longitude: Double,
+        val speedKmh: Float,
+        val batteryLevel: Int,
+        val isCharging: Boolean,
+        val recordedAtMs: Long,
+        val shouldAppendHistory: Boolean
+    )
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val uploadMutex = Mutex()
     private val profileLock = Any()
+    private val historyLock = Any()
+    private val pendingUploadLock = Any()
     private var monitorJob: Job? = null
 
     private lateinit var secureStorage: SecureStorage
@@ -81,27 +96,38 @@ class LocationTrackingService : Service(), SensorEventListener {
     private var accelerometer: Sensor? = null
     private var isSensorActive = false
 
-    // Android Activity Recognition API (utama) + penapis sensor accelerometer (sandaran)
+    // Android Activity Recognition API (penerima eksplisit patuh Android 14/15) + accelerometer (sandaran)
     private var activityTransitionClient: ActivityRecognitionClient? = null
     private var activityTransitionPendingIntent: PendingIntent? = null
-    private var activityTransitionReceiver: BroadcastReceiver? = null
-    private var isActivityRecognitionActive = false
+    @Volatile private var isActivityRecognitionActive = false
+    @Volatile private var isActivityRecognitionRequestPending = false
 
-    private var lastUploadedLocation: Location? = null
+    // Anchor GPS & cap masa pengesahan pegun (elak pepijat lokasi terkunci selepas tidur panjang)
+    private var lastAnchorLocation: Location? = null
+    private var lastAnchorWasFallback: Boolean = false
+    private var lastAnchorConfirmedNanos: Long = 0L
+    private var lastAnchorConfirmedTimeMs: Long = 0L
+
     private var lastHistoryLocation: Location? = null
-    private var lastUploadTimeMs: Long = 0L
-    private var lastMovementTimeMs: Long = System.currentTimeMillis()
+    @Volatile private var lastSuccessfulUploadTimeMs: Long = 0L
+    @Volatile private var pendingLiveUpload: PendingLiveUpload? = null
+
+    @Volatile private var lastMovementTimeMs: Long = System.currentTimeMillis()
+    @Volatile private var lastConfirmedGpsMoveTimeMs: Long = 0L
+    @Volatile private var isInStationaryTripBreak: Boolean = true
+    private var serviceStartedAtMs: Long = System.currentTimeMillis()
     private var lastEnteredStationaryMs: Long = 0L
     private var lastDriftFlushTimeMs: Long = 0L
     private var lastSpeedKmh: Float = 0f
-    private var currentProfile: PowerProfile = PowerProfile.MOVING_HIGH_BATTERY
+    @Volatile private var currentProfile: PowerProfile = PowerProfile.MOVING_HIGH_BATTERY
     private var hasLoggedServiceStart = false
 
     // Penapis sandaran accelerometer: memerlukan gerakan berterusan >= 8 saat
     private var sustainedMotionStartMs = 0L
     private var lastMotionImpulseMs = 0L
 
-    private var sentLowBatteryAlert = false
+    @Volatile private var sentLowBatteryAlert = false
+    @Volatile private var sendingLowBatteryAlert = false
     private var lastSpeedAlertTimeMs: Long = 0L
 
     // Penapis Anti-Kelajuan Palsu & Anti-Teleport GPS
@@ -116,10 +142,14 @@ class LocationTrackingService : Service(), SensorEventListener {
     private var currentTripDistanceMeters: Float = 0f
     private var currentTripPeakSpeedKmh: Float = 0f
     private var sentStopWarningToDriver: Boolean = false
-    private var sentExtendedStopToFamily: Boolean = false
+    private var driverPreWarningSentAtMs: Long = 0L
+    @Volatile private var sentExtendedStopToFamily: Boolean = false
+    @Volatile private var sendingExtendedStopToFamily: Boolean = false
     private var lastExtendedStopAlertMs: Long = 0L
     private var stopAlertExtraDelayMs: Long = 0L
     private var walkingDetectedStartMs: Long = 0L
+    private var accumulatedWalkingMs: Long = 0L
+    private var lastWalkingUpdateMs: Long = 0L
     private var stopSnoozeReceiver: BroadcastReceiver? = null
 
     // Mod Active Viewing (GPS 2.5s automatik luput selepas 10 minit)
@@ -130,6 +160,8 @@ class LocationTrackingService : Service(), SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
+        serviceStartedAtMs = System.currentTimeMillis()
+        lastMovementTimeMs = serviceStartedAtMs
         secureStorage = SecureStorage(this)
         locationRepository = LocationRepository(secureStorage)
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
@@ -138,325 +170,514 @@ class LocationTrackingService : Service(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
+        NotificationSoundHelper.ensureSafetyAlertChannel(this)
+        registerActivityTransitionCallback()
         setupActivityRecognition()
 
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
-                val now = System.currentTimeMillis()
-                val battery = BatteryHelper.getBatteryStatus(this@LocationTrackingService)
-
-                val prevLoc = lastUploadedLocation
-                val movedDistance = prevLoc?.distanceTo(loc) ?: Float.MAX_VALUE
-
-                // Guna cap masa perkakasan GPS sebenar (elak ralat apabila heartbeat baru dihantar)
-                val fixAgeMs = (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L
-                val isFreshFix = fixAgeMs in -5_000L..MAX_FIX_AGE_MS
-                val elapsedSec = computeFixElapsedSeconds(prevLoc, loc)
-                val isFixChronologicallyValid = prevLoc == null || (isFreshFix && elapsedSec >= MIN_ELAPSED_SEC_FOR_SPEED)
-
-                // 1. Tapis GPS Drift: isyarat mesti tepat (accuracy <= 35m) & jarak lebih besar daripada ralat GPS
-                val isAccurateFix = !loc.hasAccuracy() || loc.accuracy <= MAX_GPS_ACCURACY_METERS
-                if (!isAccurateFix && loc.hasAccuracy()) {
-                    AppDiagnosticLogHelper.recordDiscardedGpsDrift(loc.accuracy)
-                }
-                val driftThreshold = if (loc.hasAccuracy()) {
-                    max(MIN_DISPLACEMENT_METERS, loc.accuracy * 1.4f)
-                } else {
-                    MIN_DISPLACEMENT_METERS
-                }
-
-                // 1b. Sandaran pengesan Zon Selamat Keluarga menggunakan koordinat GPS
-                if (isAccurateFix && isFreshFix) {
-                    evaluateFamilyZonesByGps(loc, now)
-                }
-
-                // 2. Penapis 5-Lapisan Anti-Kelajuan Palsu & Anti-Teleport:
-                // Lapisan A: Semak kelajuan & ketepatan cip GPS (speedAccuracyMetersPerSecond)
-                val rawGpsSpeedKmh = if (loc.hasSpeed() && loc.speed.isFinite()) {
-                    (loc.speed * 3.6f).coerceAtLeast(0f)
-                } else {
-                    0f
-                }
-                val isChipSpeedTrustworthy = rawGpsSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH &&
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
-                        val speedErrMps = loc.speedAccuracyMetersPerSecond
-                        speedErrMps in 0f..2.5f && loc.speed > (speedErrMps * 1.2f)
-                    } else {
-                        rawGpsSpeedKmh >= 6f
-                    }
-
-                // Lapisan B: Kira kelajuan fizikal daripada jarak sebenar / selang masa GPS sebenar
-                val physicalSpeedKmh = if (
-                    prevLoc != null &&
-                    isAccurateFix &&
-                    isFixChronologicallyValid &&
-                    movedDistance >= driftThreshold
-                ) {
-                    (movedDistance / elapsedSec) * 3.6f
-                } else {
-                    0f
-                }
-
-                val isTeleportJump = prevLoc != null &&
-                    isAccurateFix &&
-                    isFixChronologicallyValid &&
-                    movedDistance >= driftThreshold &&
-                    physicalSpeedKmh > MAX_PLAUSIBLE_SPEED_KMH
-
-                // Pemulihan Anchor: jika 2 bacaan tepat berturut-turut sahkan lokasi baru (contoh keluar terowong / GPS baru kunci)
-                var didReanchorAfterJump = false
-                if (isTeleportJump) {
-                    val prevPending = pendingJumpLocation
-                    val pendingElapsedSec = computeFixElapsedSeconds(prevPending, loc)
-                    val pendingDist = prevPending?.distanceTo(loc) ?: Float.MAX_VALUE
-                    val pendingSpeedKmh = if (pendingElapsedSec >= MIN_ELAPSED_SEC_FOR_SPEED) {
-                        (pendingDist / pendingElapsedSec) * 3.6f
-                    } else {
-                        Float.MAX_VALUE
-                    }
-
-                    if (prevPending != null &&
-                        pendingElapsedSec >= 2.0f &&
-                        pendingDist <= 250f &&
-                        pendingSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH
-                    ) {
-                        didReanchorAfterJump = true
-                        pendingJumpLocation = null
-                    } else {
-                        pendingJumpLocation = loc
-                        if (loc.hasAccuracy()) {
-                            AppDiagnosticLogHelper.recordDiscardedGpsDrift(loc.accuracy)
-                        }
-                    }
-                } else if (isAccurateFix && isFreshFix) {
-                    pendingJumpLocation = null
-                }
-
-                val isPhysicalSpeedPlausible = physicalSpeedKmh in MIN_MOVING_SPEED_KMH..MAX_PLAUSIBLE_SPEED_KMH
-
-                // Lapisan C: Semak konsistensi arah (elak pantulan GPS ke depan & ke belakang di dalam bangunan)
-                val currentBearing = if (prevLoc != null && movedDistance >= driftThreshold) {
-                    prevLoc.bearingTo(loc)
-                } else {
-                    null
-                }
-                val isBounceBack = if (currentBearing != null && previousMoveBearingDeg != null) {
-                    val diff = abs(((currentBearing - previousMoveBearingDeg!! + 540f) % 360f) - 180f)
-                    diff >= 150f && movedDistance < 65f
-                } else {
-                    false
-                }
-
-                val rawDisplacementValid = prevLoc != null &&
-                    isAccurateFix &&
-                    isFixChronologicallyValid &&
-                    movedDistance >= driftThreshold &&
-                    isPhysicalSpeedPlausible &&
-                    !isTeleportJump &&
-                    !isBounceBack
-
-                if (rawDisplacementValid) {
-                    consecutiveValidMoves++
-                    previousMoveBearingDeg = currentBearing
-                } else if (prevLoc != null && (isTeleportJump || isBounceBack || (isAccurateFix && movedDistance < driftThreshold))) {
-                    consecutiveValidMoves = 0
-                    if (isTeleportJump || (isAccurateFix && movedDistance < driftThreshold)) {
-                        recentSpeedsKmh.clear()
-                        consecutiveSpeedLimitHits = 0
-                    }
-                }
-
-                // Lapisan D: Pengesahan silang Activity Recognition & WAJIB lulus rawDisplacementValid
-                val isConfirmedMoving = when {
-                    prevLoc == null -> true
-                    !rawDisplacementValid -> false
-                    isSystemConfirmedStill && movedDistance < 40f -> false
-                    consecutiveValidMoves >= 2 -> true
-                    isChipSpeedTrustworthy && rawGpsSpeedKmh in 12f..MAX_PLAUSIBLE_SPEED_KMH -> true
-                    else -> false
-                }
-
-                // Lapisan E: Kiraan kelajuan selamat + had pecutan + penapis median 3-bacaan
-                val speedKmh = if (!isConfirmedMoving || prevLoc == null || didReanchorAfterJump) {
-                    0f
-                } else {
-                    val candidateSpeed = when {
-                        isChipSpeedTrustworthy && rawGpsSpeedKmh >= 4f && physicalSpeedKmh >= 3f -> {
-                            minOf(rawGpsSpeedKmh, physicalSpeedKmh * 1.5f)
-                        }
-                        isPhysicalSpeedPlausible && physicalSpeedKmh >= 4f -> {
-                            physicalSpeedKmh
-                        }
-                        else -> 0f
-                    }.coerceIn(0f, MAX_PLAUSIBLE_SPEED_KMH)
-
-                    val chipAndPhysicsAgree = isChipSpeedTrustworthy &&
-                        rawGpsSpeedKmh >= 4f &&
-                        abs(rawGpsSpeedKmh - physicalSpeedKmh) <= max(20f, physicalSpeedKmh * 0.35f)
-
-                    val maxPlausibleDelta = (elapsedSec * MAX_ACCEL_KMH_PER_SEC).coerceAtLeast(35f)
-                    val accelGuardedSpeed = if (
-                        !chipAndPhysicsAgree &&
-                        lastSpeedKmh > 0f &&
-                        (candidateSpeed - lastSpeedKmh) > maxPlausibleDelta
-                    ) {
-                        (lastSpeedKmh + maxPlausibleDelta).coerceAtMost(MAX_PLAUSIBLE_SPEED_KMH)
-                    } else {
-                        candidateSpeed
-                    }
-
-                    if (accelGuardedSpeed >= 4f) {
-                        computeMedianSpeed(accelGuardedSpeed).coerceIn(0f, MAX_PLAUSIBLE_SPEED_KMH)
-                    } else {
-                        0f
-                    }
-                }
-                lastSpeedKmh = speedKmh
-
-                val wasStationaryBeforeMove = (now - lastMovementTimeMs) >= IDLE_THRESHOLD_MS
-                if (isConfirmedMoving && prevLoc != null) {
-                    lastMovementTimeMs = now
-                    if (movedDistance >= 60f) {
-                        sentStopWarningToDriver = false
-                        sentExtendedStopToFamily = false
-                        stopAlertExtraDelayMs = 0L
-                    }
-                    if (isAccurateFix && movedDistance in 10f..5000f) {
-                        if (wasStationaryBeforeMove) {
-                            currentTripDistanceMeters = movedDistance
-                            currentTripPeakSpeedKmh = speedKmh
-                        } else {
-                            currentTripDistanceMeters += movedDistance
-                            currentTripPeakSpeedKmh = max(currentTripPeakSpeedKmh, speedKmh)
-                        }
-                        AppDiagnosticLogHelper.recordMovingSegment(
-                            context = this@LocationTrackingService,
-                            distanceMeters = movedDistance,
-                            speedKmh = speedKmh,
-                            elapsedSeconds = elapsedSec,
-                            isNewTripStart = wasStationaryBeforeMove
-                        )
-                    }
-                } else if (prevLoc != null && !isTeleportJump) {
-                    evaluateExtendedUnscheduledStop(loc, now)
-                }
-
-                val userName = FirebaseAuth.getInstance().currentUser?.displayName ?: "Ahli Keluarga"
-
-                // 3. Amaran Bateri Lemah (< 15%)
-                if (secureStorage.isLowBatteryAlertEnabled() && battery.level < 15 && !battery.isCharging) {
-                    if (!sentLowBatteryAlert) {
-                        sentLowBatteryAlert = true
-                        serviceScope.launch {
-                            withTimeoutOrNull(4000L) {
-                                locationRepository.postFamilyAlert(
-                                    type = "BATTERY",
-                                    message = "Amaran Bateri: Bateri telefon $userName tinggal ${battery.level}%!"
-                                )
-                            }
-                        }
-                    }
-                } else if (battery.level >= 20 || battery.isCharging) {
-                    sentLowBatteryAlert = false
-                }
-
-                // 4. Amaran Had Laju (memerlukan 2 bacaan sah berturut-turut untuk elak amaran palsu)
-                val speedLimit = secureStorage.getSpeedLimitKmh()
-                if (secureStorage.isSpeedAlertEnabled() && isConfirmedMoving && prevLoc != null && speedKmh > speedLimit) {
-                    consecutiveSpeedLimitHits++
-                    if (consecutiveSpeedLimitHits >= 2 && now - lastSpeedAlertTimeMs > 600_000L) {
-                        lastSpeedAlertTimeMs = now
-                        consecutiveSpeedLimitHits = 0
-                        serviceScope.launch {
-                            withTimeoutOrNull(4000L) {
-                                locationRepository.postFamilyAlert(
-                                    type = "SPEED",
-                                    message = "Amaran Had Laju: $userName memandu pada kelajuan ${speedKmh.roundToInt()} km/j (Had: ${speedLimit.roundToInt()} km/j)."
-                                )
-                            }
-                        }
-                    }
-                } else if (isAccurateFix) {
-                    consecutiveSpeedLimitHits = 0
-                }
-
-                // 5. Kemas kini profil kuasa adaptif
-                evaluatePowerProfile(now, battery.level, battery.isCharging)
-
-                // 6. Muat naik ke Firestore atau simpan ke barisan luar talian (Offline Route Queue)
-                val heartbeatMs = if (currentProfile == PowerProfile.STATIONARY_LOW_BATTERY) {
-                    HEARTBEAT_LOW_BATTERY_MS
-                } else {
-                    HEARTBEAT_NORMAL_MS
-                }
-                val elapsedSinceLastUpload = now - lastUploadTimeMs
-                val shouldUpdateAnchor = isConfirmedMoving || didReanchorAfterJump
-                val shouldUpload = prevLoc == null ||
-                        shouldUpdateAnchor ||
-                        elapsedSinceLastUpload >= heartbeatMs
-
-                if (!shouldUpload) return
-                if (!uploadMutex.tryLock()) return
-
-                val uploadLat = if (shouldUpdateAnchor) loc.latitude else (prevLoc?.latitude ?: loc.latitude)
-                val uploadLng = if (shouldUpdateAnchor) loc.longitude else (prevLoc?.longitude ?: loc.longitude)
-
-                if (shouldUpdateAnchor) {
-                    lastUploadedLocation = loc
-                }
-                lastUploadTimeMs = now
-
-                serviceScope.launch {
-                    try {
-                        val isOnline = OfflineRouteQueueHelper.isNetworkAvailable(this@LocationTrackingService)
-                        if (isOnline) {
-                            val liveSent = locationRepository.uploadEncryptedLocation(
-                                latitude = uploadLat,
-                                longitude = uploadLng,
-                                speedKmh = speedKmh,
-                                batteryLevel = battery.level,
-                                isCharging = battery.isCharging,
-                                context = this@LocationTrackingService
-                            )
-                            if (liveSent) {
-                                locationRepository.flushOfflineRouteQueue(this@LocationTrackingService)
-                            }
-                        } else {
-                            AppDiagnosticLogHelper.logSyncIssue(
-                                context = this@LocationTrackingService,
-                                operation = "Lokasi Langsung",
-                                reason = "Tiada sambungan internet"
-                            )
-                        }
-
-                        if (isConfirmedMoving && !isTeleportJump) {
-                            val prevHist = lastHistoryLocation
-                            val histStepMeters = when (currentProfile) {
-                                PowerProfile.MOVING_CHARGING -> 50f
-                                PowerProfile.MOVING_HIGH_BATTERY -> 65f
-                                else -> 80f
-                            }
-                            if (prevHist == null || prevHist.distanceTo(loc) >= histStepMeters) {
-                                lastHistoryLocation = loc
-                                locationRepository.appendHistoryPoint(
-                                    latitude = uploadLat,
-                                    longitude = uploadLng,
-                                    context = this@LocationTrackingService,
-                                    recordedAtMs = now
-                                )
-                            }
-                        }
-                    } finally {
-                        uploadMutex.unlock()
-                    }
-                }
+                handleLocationUpdate(loc)
             }
         }
 
         setupStopSnoozeReceiver()
         setupActiveViewingListener()
         startBackgroundMonitorLoop()
+    }
+
+    private fun resolveUserName(): String {
+        return FirebaseAuth.getInstance().currentUser?.displayName
+            ?.takeIf { it.isNotBlank() }
+            ?: secureStorage.getCachedUserName()?.takeIf { it.isNotBlank() }
+            ?: "Ahli Keluarga"
+    }
+
+    private fun handleLocationUpdate(loc: Location) {
+        val now = System.currentTimeMillis()
+        val battery = BatteryHelper.getBatteryStatus(this)
+
+        val prevLoc = lastAnchorLocation
+        val movedDistance = prevLoc?.distanceTo(loc) ?: 0f
+
+        // Guna cap masa perkakasan GPS sebenar (elak ralat apabila heartbeat baru dihantar)
+        val fixAgeMs = (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L
+        val isFreshFix = fixAgeMs in -5_000L..MAX_FIX_AGE_MS
+
+        // 1. Tapis GPS Drift: isyarat mesti tepat (accuracy <= 35m) & jarak lebih besar daripada ralat GPS
+        val isAccurateFix = !loc.hasAccuracy() || loc.accuracy <= MAX_GPS_ACCURACY_METERS
+        if (!isAccurateFix && loc.hasAccuracy()) {
+            AppDiagnosticLogHelper.recordDiscardedGpsDrift(loc.accuracy)
+        }
+
+        // Kes permulaan (prevLoc == null): tolak bacaan tidak tepat/basi supaya tidak jadi anchor rosak
+        if (prevLoc == null) {
+            val waitedEnoughForFallback = (now - serviceStartedAtMs) >= INITIAL_FALLBACK_WAIT_MS &&
+                (!loc.hasAccuracy() || loc.accuracy <= INITIAL_FALLBACK_MAX_ACCURACY_M)
+            if (!isFreshFix || (!isAccurateFix && !waitedEnoughForFallback)) {
+                return
+            }
+            lastAnchorLocation = loc
+            lastAnchorWasFallback = !isAccurateFix
+            lastAnchorConfirmedNanos = loc.elapsedRealtimeNanos
+            lastAnchorConfirmedTimeMs = loc.time
+            if (isAccurateFix) {
+                serviceScope.launch { evaluateFamilyZonesByGps(loc, now) }
+            }
+            queueAndTriggerLiveUpload(
+                loc = loc,
+                speedKmh = 0f,
+                battery = battery,
+                now = now,
+                shouldAppendHistory = false
+            )
+            return
+        }
+
+        // Jika anchor awal ialah sandaran kasar (>35m) dan kini dapat isyarat GPS tepat, ganti terus tanpa anggap teleport
+        if (lastAnchorWasFallback && isAccurateFix && isFreshFix) {
+            lastAnchorLocation = loc
+            lastAnchorWasFallback = false
+            lastAnchorConfirmedNanos = loc.elapsedRealtimeNanos
+            lastAnchorConfirmedTimeMs = loc.time
+            pendingJumpLocation = null
+            serviceScope.launch { evaluateFamilyZonesByGps(loc, now) }
+            queueAndTriggerLiveUpload(
+                loc = loc,
+                speedKmh = 0f,
+                battery = battery,
+                now = now,
+                shouldAppendHistory = false
+            )
+            return
+        }
+
+        val elapsedSec = computeElapsedSinceAnchorConfirmedSeconds(loc)
+        val isFixChronologicallyValid = isFreshFix && elapsedSec >= MIN_ELAPSED_SEC_FOR_SPEED
+
+        val driftThreshold = if (loc.hasAccuracy()) {
+            max(MIN_DISPLACEMENT_METERS, loc.accuracy * 1.4f)
+        } else {
+            MIN_DISPLACEMENT_METERS
+        }
+
+        // 1b. Sandaran pengesan Zon Selamat Keluarga (dijalankan di IO thread supaya tidak sekat Main thread)
+        if (isAccurateFix && isFreshFix) {
+            serviceScope.launch { evaluateFamilyZonesByGps(loc, now) }
+        }
+
+        // Jika bacaan tepat mengesahkan masih pegun berhampiran anchor, segarkan cap masa anchor
+        // tanpa mengubah koordinat anchor (cegah drift + cegah lokasi terkunci selepas tidur panjang)
+        if (isAccurateFix && isFreshFix && movedDistance < driftThreshold) {
+            if (loc.elapsedRealtimeNanos > lastAnchorConfirmedNanos) {
+                lastAnchorConfirmedNanos = loc.elapsedRealtimeNanos
+                lastAnchorConfirmedTimeMs = loc.time
+            }
+        }
+
+        // 2. Penapis 5-Lapisan Anti-Kelajuan Palsu & Anti-Teleport:
+        // Lapisan A: Semak kelajuan & ketepatan cip GPS
+        val rawGpsSpeedKmh = if (loc.hasSpeed() && loc.speed.isFinite()) {
+            (loc.speed * 3.6f).coerceAtLeast(0f)
+        } else {
+            0f
+        }
+        val isChipSpeedTrustworthy = rawGpsSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH &&
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
+                val speedErrMps = loc.speedAccuracyMetersPerSecond
+                speedErrMps in 0f..2.5f && loc.speed > (speedErrMps * 1.2f)
+            } else {
+                rawGpsSpeedKmh >= 6f
+            }
+
+        // Lapisan B: Kira kelajuan fizikal daripada jarak sebenar / selang masa sejak pengesahan anchor terakhir
+        val physicalSpeedKmh = if (
+            isAccurateFix &&
+            isFixChronologicallyValid &&
+            movedDistance >= driftThreshold
+        ) {
+            (movedDistance / elapsedSec) * 3.6f
+        } else {
+            0f
+        }
+
+        val isTeleportJump = isAccurateFix &&
+            isFixChronologicallyValid &&
+            movedDistance >= driftThreshold &&
+            physicalSpeedKmh > MAX_PLAUSIBLE_SPEED_KMH
+
+        // Pemulihan Anchor: jika 2 bacaan tepat berturut-turut sahkan lokasi baru (cth: keluar terowong)
+        var didReanchorAfterJump = false
+        if (isTeleportJump) {
+            val prevPending = pendingJumpLocation
+            val pendingElapsedSec = computeFixElapsedSeconds(prevPending, loc)
+            val pendingDist = prevPending?.distanceTo(loc) ?: Float.MAX_VALUE
+            val pendingSpeedKmh = if (pendingElapsedSec >= MIN_ELAPSED_SEC_FOR_SPEED) {
+                (pendingDist / pendingElapsedSec) * 3.6f
+            } else {
+                Float.MAX_VALUE
+            }
+
+            if (prevPending != null &&
+                pendingElapsedSec >= 2.0f &&
+                pendingDist <= 250f &&
+                pendingSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH
+            ) {
+                didReanchorAfterJump = true
+                pendingJumpLocation = null
+            } else {
+                pendingJumpLocation = loc
+                if (loc.hasAccuracy()) {
+                    AppDiagnosticLogHelper.recordDiscardedGpsDrift(loc.accuracy)
+                }
+            }
+        } else if (isAccurateFix && isFreshFix) {
+            pendingJumpLocation = null
+        }
+
+        // Selepas selang tidur panjang (>60s), jarak besar (>=60m) tetap dianggap gerakan sah
+        // walaupun kelajuan purata sepanjang tempoh tidur tercampur dengan waktu pegun
+        val isClearWakeDisplacement = elapsedSec > 60f &&
+            movedDistance >= max(driftThreshold * 2f, 60f) &&
+            physicalSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH
+
+        val isPhysicalSpeedPlausible =
+            (physicalSpeedKmh in MIN_MOVING_SPEED_KMH..MAX_PLAUSIBLE_SPEED_KMH) ||
+                isClearWakeDisplacement
+
+        // Lapisan C: Semak konsistensi arah (elak pantulan GPS ke depan & ke belakang di dalam bangunan)
+        val currentBearing = if (movedDistance >= driftThreshold) {
+            prevLoc.bearingTo(loc)
+        } else {
+            null
+        }
+        val isBounceBack = if (currentBearing != null && previousMoveBearingDeg != null) {
+            val diff = abs(((currentBearing - previousMoveBearingDeg!! + 540f) % 360f) - 180f)
+            diff >= 150f && movedDistance < 65f
+        } else {
+            false
+        }
+
+        val rawDisplacementValid = isAccurateFix &&
+            isFixChronologicallyValid &&
+            movedDistance >= driftThreshold &&
+            isPhysicalSpeedPlausible &&
+            !isTeleportJump &&
+            !isBounceBack
+
+        if (rawDisplacementValid) {
+            consecutiveValidMoves++
+            previousMoveBearingDeg = currentBearing
+        } else if (isTeleportJump || isBounceBack || (isAccurateFix && movedDistance < driftThreshold)) {
+            consecutiveValidMoves = 0
+            if (isTeleportJump || (isAccurateFix && movedDistance < driftThreshold)) {
+                recentSpeedsKmh.clear()
+                consecutiveSpeedLimitHits = 0
+            }
+        }
+
+        // Lapisan D: Pengesahan silang Activity Recognition & WAJIB lulus rawDisplacementValid
+        val isConfirmedMoving = when {
+            !rawDisplacementValid -> false
+            isSystemConfirmedStill && movedDistance < 40f -> false
+            isClearWakeDisplacement -> true
+            consecutiveValidMoves >= 2 -> true
+            isChipSpeedTrustworthy && rawGpsSpeedKmh in 12f..MAX_PLAUSIBLE_SPEED_KMH -> true
+            else -> false
+        }
+
+        // Lapisan E: Kiraan kelajuan selamat + had pecutan + penapis median 3-bacaan
+        val speedKmh = if (!isConfirmedMoving || didReanchorAfterJump) {
+            0f
+        } else {
+            val candidateSpeed = when {
+                isClearWakeDisplacement && isChipSpeedTrustworthy && rawGpsSpeedKmh >= 4f -> {
+                    rawGpsSpeedKmh
+                }
+                isChipSpeedTrustworthy && rawGpsSpeedKmh >= 4f && physicalSpeedKmh >= 3f -> {
+                    minOf(rawGpsSpeedKmh, physicalSpeedKmh * 1.5f)
+                }
+                physicalSpeedKmh in 4f..MAX_PLAUSIBLE_SPEED_KMH -> {
+                    physicalSpeedKmh
+                }
+                else -> 0f
+            }.coerceIn(0f, MAX_PLAUSIBLE_SPEED_KMH)
+
+            val chipAndPhysicsAgree = isChipSpeedTrustworthy &&
+                rawGpsSpeedKmh >= 4f &&
+                abs(rawGpsSpeedKmh - physicalSpeedKmh) <= max(20f, physicalSpeedKmh * 0.35f)
+
+            val maxPlausibleDelta = (elapsedSec * MAX_ACCEL_KMH_PER_SEC).coerceAtLeast(35f)
+            val accelGuardedSpeed = if (
+                !chipAndPhysicsAgree &&
+                !isClearWakeDisplacement &&
+                lastSpeedKmh > 0f &&
+                (candidateSpeed - lastSpeedKmh) > maxPlausibleDelta
+            ) {
+                (lastSpeedKmh + maxPlausibleDelta).coerceAtMost(MAX_PLAUSIBLE_SPEED_KMH)
+            } else {
+                candidateSpeed
+            }
+
+            if (accelGuardedSpeed >= 4f) {
+                computeMedianSpeed(accelGuardedSpeed).coerceIn(0f, MAX_PLAUSIBLE_SPEED_KMH)
+            } else {
+                0f
+            }
+        }
+        lastSpeedKmh = speedKmh
+
+        val shouldUpdateAnchor = isConfirmedMoving || didReanchorAfterJump
+
+        // Kemas kini anchor & statistik perjalanan SEBELUM sekatan uploadMutex
+        // supaya jarak harian tidak pernah terhitung berganda semasa rangkaian perlahan
+        if (isConfirmedMoving) {
+            val isNewTripStart = isInStationaryTripBreak ||
+                (lastConfirmedGpsMoveTimeMs > 0L && (now - lastConfirmedGpsMoveTimeMs) >= IDLE_THRESHOLD_MS)
+
+            lastMovementTimeMs = now
+            lastConfirmedGpsMoveTimeMs = now
+            isInStationaryTripBreak = false
+
+            if (movedDistance >= 60f) {
+                sentStopWarningToDriver = false
+                driverPreWarningSentAtMs = 0L
+                sentExtendedStopToFamily = false
+                stopAlertExtraDelayMs = 0L
+                accumulatedWalkingMs = 0L
+                walkingDetectedStartMs = 0L
+            }
+
+            if (isAccurateFix && movedDistance in 10f..5000f) {
+                if (isNewTripStart) {
+                    currentTripDistanceMeters = movedDistance
+                    currentTripPeakSpeedKmh = speedKmh
+                } else {
+                    currentTripDistanceMeters += movedDistance
+                    currentTripPeakSpeedKmh = max(currentTripPeakSpeedKmh, speedKmh)
+                }
+                val segDist = movedDistance
+                val segSpd = speedKmh
+                val segElapsed = elapsedSec
+                serviceScope.launch {
+                    AppDiagnosticLogHelper.recordMovingSegment(
+                        context = this@LocationTrackingService,
+                        distanceMeters = segDist,
+                        speedKmh = segSpd,
+                        elapsedSeconds = segElapsed,
+                        isNewTripStart = isNewTripStart
+                    )
+                }
+            }
+        } else if (didReanchorAfterJump) {
+            // Keluar terowong / pemulihan anchor: bangunkan daripada mod tidur serta-merta
+            lastMovementTimeMs = now
+            lastConfirmedGpsMoveTimeMs = now
+            isInStationaryTripBreak = false
+        } else if (!isTeleportJump) {
+            evaluateExtendedUnscheduledStop(loc, now)
+        }
+
+        if (shouldUpdateAnchor) {
+            lastAnchorLocation = loc
+            lastAnchorWasFallback = false
+            lastAnchorConfirmedNanos = loc.elapsedRealtimeNanos
+            lastAnchorConfirmedTimeMs = loc.time
+        }
+
+        val userName = resolveUserName()
+
+        // 3. Amaran Bateri Lemah (< 15%) — hanya tanda dihantar selepas disahkan berjaya
+        if (secureStorage.isLowBatteryAlertEnabled() && battery.level < 15 && !battery.isCharging) {
+            if (!sentLowBatteryAlert && !sendingLowBatteryAlert) {
+                sendingLowBatteryAlert = true
+                val levelSnapshot = battery.level
+                serviceScope.launch {
+                    try {
+                        val res = withTimeoutOrNull(6_000L) {
+                            locationRepository.postFamilyAlert(
+                                type = "BATTERY",
+                                message = "Amaran Bateri: Bateri telefon $userName tinggal $levelSnapshot%!"
+                            )
+                        }
+                        if (res?.isSuccess == true) {
+                            sentLowBatteryAlert = true
+                        }
+                    } finally {
+                        sendingLowBatteryAlert = false
+                    }
+                }
+            }
+        } else if (battery.level >= 20 || battery.isCharging) {
+            sentLowBatteryAlert = false
+        }
+
+        // 4. Amaran Had Laju (memerlukan 2 bacaan sah berturut-turut)
+        val speedLimit = secureStorage.getSpeedLimitKmh()
+        if (secureStorage.isSpeedAlertEnabled() && isConfirmedMoving && speedKmh > speedLimit) {
+            consecutiveSpeedLimitHits++
+            if (consecutiveSpeedLimitHits >= 2 && now - lastSpeedAlertTimeMs > 600_000L) {
+                lastSpeedAlertTimeMs = now
+                consecutiveSpeedLimitHits = 0
+                val reportedSpeed = speedKmh.roundToInt()
+                val reportedLimit = speedLimit.roundToInt()
+                serviceScope.launch {
+                    withTimeoutOrNull(6_000L) {
+                        locationRepository.postFamilyAlert(
+                            type = "SPEED",
+                            message = "Amaran Had Laju: $userName memandu pada kelajuan $reportedSpeed km/j (Had: $reportedLimit km/j)."
+                        )
+                    }
+                }
+            }
+        } else if (isAccurateFix) {
+            consecutiveSpeedLimitHits = 0
+        }
+
+        // 5. Kemas kini profil kuasa adaptif
+        evaluatePowerProfile(now, battery.level, battery.isCharging)
+
+        // 6. Tentukan sama ada perlu muat naik langsung / rekod sejarah
+        val heartbeatMs = if (currentProfile == PowerProfile.STATIONARY_LOW_BATTERY) {
+            HEARTBEAT_LOW_BATTERY_MS
+        } else {
+            HEARTBEAT_NORMAL_MS
+        }
+        val elapsedSinceLastSuccess = now - lastSuccessfulUploadTimeMs
+        val hasPendingRetry = pendingLiveUpload != null
+        val shouldUpload = shouldUpdateAnchor ||
+            hasPendingRetry ||
+            elapsedSinceLastSuccess >= heartbeatMs
+
+        if (!shouldUpload) return
+
+        val uploadLoc = if (shouldUpdateAnchor) loc else (lastAnchorLocation ?: loc)
+        val shouldAppendHistory = isConfirmedMoving && !isTeleportJump && shouldRecordHistoryPoint(uploadLoc)
+        queueAndTriggerLiveUpload(
+            loc = uploadLoc,
+            speedKmh = speedKmh,
+            battery = battery,
+            now = now,
+            shouldAppendHistory = shouldAppendHistory
+        )
+    }
+
+    private fun shouldRecordHistoryPoint(loc: Location): Boolean {
+        synchronized(historyLock) {
+            val prevHist = lastHistoryLocation
+            val histStepMeters = when (currentProfile) {
+                PowerProfile.ACTIVE_VIEWING,
+                PowerProfile.MOVING_CHARGING -> 50f
+                PowerProfile.MOVING_HIGH_BATTERY -> 65f
+                else -> 80f
+            }
+            if (prevHist == null || prevHist.distanceTo(loc) >= histStepMeters) {
+                lastHistoryLocation = loc
+                return true
+            }
+            return false
+        }
+    }
+
+    private fun queueAndTriggerLiveUpload(
+        loc: Location,
+        speedKmh: Float,
+        battery: BatteryHelper.BatteryStatus,
+        now: Long,
+        shouldAppendHistory: Boolean
+    ) {
+        synchronized(pendingUploadLock) {
+            val existingHist = pendingLiveUpload?.shouldAppendHistory == true
+            pendingLiveUpload = PendingLiveUpload(
+                latitude = loc.latitude,
+                longitude = loc.longitude,
+                speedKmh = speedKmh,
+                batteryLevel = battery.level,
+                isCharging = battery.isCharging,
+                recordedAtMs = now,
+                shouldAppendHistory = shouldAppendHistory || existingHist
+            )
+        }
+        drainPendingLiveUploadAsync()
+    }
+
+    private fun drainPendingLiveUploadAsync() {
+        serviceScope.launch {
+            if (!uploadMutex.tryLock()) return@launch
+            try {
+                while (isActive) {
+                    val payload = synchronized(pendingUploadLock) {
+                        val current = pendingLiveUpload
+                        pendingLiveUpload = null
+                        current
+                    } ?: break
+
+                    val isOnline = OfflineRouteQueueHelper.isNetworkAvailable(this@LocationTrackingService)
+                    if (isOnline) {
+                        val liveSent = locationRepository.uploadEncryptedLocation(
+                            latitude = payload.latitude,
+                            longitude = payload.longitude,
+                            speedKmh = payload.speedKmh,
+                            batteryLevel = payload.batteryLevel,
+                            isCharging = payload.isCharging,
+                            context = this@LocationTrackingService
+                        )
+                        if (liveSent) {
+                            lastSuccessfulUploadTimeMs = System.currentTimeMillis()
+                            locationRepository.flushOfflineRouteQueue(this@LocationTrackingService)
+                        } else {
+                            // Kekalkan untuk cubaan semula apabila rangkaian pulih jika tiada titik baharu menggantikannya
+                            restorePendingLiveIfEmpty(payload.copy(shouldAppendHistory = false))
+                        }
+                    } else {
+                        restorePendingLiveIfEmpty(payload.copy(shouldAppendHistory = false))
+                        AppDiagnosticLogHelper.logSyncIssue(
+                            context = this@LocationTrackingService,
+                            operation = "Lokasi Langsung",
+                            reason = "Tiada sambungan internet"
+                        )
+                    }
+
+                    if (payload.shouldAppendHistory) {
+                        locationRepository.appendHistoryPoint(
+                            latitude = payload.latitude,
+                            longitude = payload.longitude,
+                            context = this@LocationTrackingService,
+                            recordedAtMs = payload.recordedAtMs
+                        )
+                    }
+
+                    // Jika luar talian, berhenti sementara dan tunggu monitorJob / bacaan seterusnya
+                    if (!isOnline) break
+                }
+            } finally {
+                uploadMutex.unlock()
+            }
+        }
+    }
+
+    private fun restorePendingLiveIfEmpty(fallback: PendingLiveUpload) {
+        synchronized(pendingUploadLock) {
+            if (pendingLiveUpload == null) {
+                pendingLiveUpload = fallback
+            }
+        }
+    }
+
+    private fun computeElapsedSinceAnchorConfirmedSeconds(currLoc: Location): Float {
+        if (lastAnchorConfirmedNanos > 0L) {
+            val nanoDiff = currLoc.elapsedRealtimeNanos - lastAnchorConfirmedNanos
+            if (nanoDiff > 0L) {
+                return nanoDiff / 1_000_000_000f
+            }
+        }
+        if (lastAnchorConfirmedTimeMs > 0L) {
+            val timeDiffMs = currLoc.time - lastAnchorConfirmedTimeMs
+            if (timeDiffMs > 0L) {
+                return timeDiffMs / 1000f
+            }
+        }
+        return computeFixElapsedSeconds(lastAnchorLocation, currLoc)
     }
 
     private fun computeFixElapsedSeconds(prevLoc: Location?, currLoc: Location): Float {
@@ -494,6 +715,7 @@ class LocationTrackingService : Service(), SensorEventListener {
 
                 stopAlertExtraDelayMs = (nextTargetMs - baseThresholdMs).coerceAtLeast(1_800_000L)
                 sentStopWarningToDriver = false
+                driverPreWarningSentAtMs = 0L
                 sentExtendedStopToFamily = false
                 NotificationManagerCompat.from(this@LocationTrackingService)
                     .cancel(STOP_WARNING_NOTIF_ID)
@@ -536,7 +758,20 @@ class LocationTrackingService : Service(), SensorEventListener {
         familyWatchListener = FirebaseFirestore.getInstance()
             .collection("families")
             .document(familyId)
-            .addSnapshotListener { snap, _ ->
+            .addSnapshotListener { snap, error ->
+                if (error != null) {
+                    // Lepaskan pendengar rosak supaya monitorJob dapat menyambung semula secara automatik
+                    familyWatchListener?.remove()
+                    familyWatchListener = null
+                    listeningFamilyId = null
+                    listeningUid = null
+                    AppDiagnosticLogHelper.logSyncIssue(
+                        context = this,
+                        operation = "Active Viewing Listener",
+                        reason = error.message ?: "Ralat sambungan Firestore"
+                    )
+                    return@addSnapshotListener
+                }
                 if (snap == null || !snap.exists()) return@addSnapshotListener
                 val untilMs = snap.getLong("activeViewingUntil") ?: 0L
                 val viewerUid = snap.getString("activeViewerUid").orEmpty()
@@ -579,69 +814,75 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
     }
 
+    private fun registerActivityTransitionCallback() {
+        ActivityTransitionReceiver.onTransitionEvents = { events ->
+            mainHandler.post {
+                handleActivityTransitionEvents(events)
+            }
+        }
+    }
+
+    private fun handleActivityTransitionEvents(events: List<ActivityTransitionEvent>) {
+        val now = System.currentTimeMillis()
+        for (event in events) {
+            if (event.transitionType != ActivityTransition.ACTIVITY_TRANSITION_ENTER) continue
+            if (event.activityType == DetectedActivity.STILL) {
+                if (walkingDetectedStartMs > 0L) {
+                    accumulatedWalkingMs += (now - walkingDetectedStartMs).coerceIn(0L, 60_000L)
+                    walkingDetectedStartMs = 0L
+                    lastWalkingUpdateMs = now
+                }
+                isSystemConfirmedStill = true
+                consecutiveValidMoves = 0
+                consecutiveSpeedLimitHits = 0
+                recentSpeedsKmh.clear()
+            } else if (event.activityType in WAKEUP_ACTIVITIES) {
+                isSystemConfirmedStill = false
+                if (event.activityType == DetectedActivity.WALKING ||
+                    event.activityType == DetectedActivity.RUNNING
+                ) {
+                    if (walkingDetectedStartMs == 0L) {
+                        walkingDetectedStartMs = now
+                    }
+                    lastWalkingUpdateMs = now
+                } else {
+                    walkingDetectedStartMs = 0L
+                }
+
+                val actName = when (event.activityType) {
+                    DetectedActivity.IN_VEHICLE -> "Dalam Kenderaan"
+                    DetectedActivity.ON_BICYCLE -> "Berbasikal"
+                    DetectedActivity.WALKING -> "Berjalan Kaki"
+                    DetectedActivity.RUNNING -> "Berlari"
+                    else -> "Aktiviti Fizikal"
+                }
+                if (currentProfile == PowerProfile.STATIONARY_NORMAL ||
+                    currentProfile == PowerProfile.STATIONARY_LOW_BATTERY
+                ) {
+                    AppDiagnosticLogHelper.logWakeupTrigger(
+                        context = this,
+                        source = "ActivityRecognition: $actName",
+                        profileBefore = currentProfile.name
+                    )
+                }
+                // Kemas kini lastMovementTimeMs untuk bangun profil GPS,
+                // tetapi JANGAN reset isInStationaryTripBreak supaya tripCount kekal tepat
+                lastMovementTimeMs = now
+                val battery = BatteryHelper.getBatteryStatus(this)
+                evaluatePowerProfile(now, battery.level, battery.isCharging)
+                break
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun setupActivityRecognition() {
-        if (isActivityRecognitionActive || !hasActivityRecognitionPermission()) return
+        if (isActivityRecognitionActive || isActivityRecognitionRequestPending || !hasActivityRecognitionPermission()) {
+            return
+        }
 
+        isActivityRecognitionRequestPending = true
         try {
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    if (intent == null || !ActivityTransitionResult.hasResult(intent)) return
-                    val result = ActivityTransitionResult.extractResult(intent) ?: return
-                    for (event in result.transitionEvents) {
-                        if (event.transitionType == ActivityTransition.ACTIVITY_TRANSITION_ENTER) {
-                            if (event.activityType == DetectedActivity.STILL) {
-                                isSystemConfirmedStill = true
-                                consecutiveValidMoves = 0
-                                consecutiveSpeedLimitHits = 0
-                                recentSpeedsKmh.clear()
-                                walkingDetectedStartMs = 0L
-                            } else if (event.activityType in WAKEUP_ACTIVITIES) {
-                                isSystemConfirmedStill = false
-                                val now = System.currentTimeMillis()
-
-                                if (event.activityType == DetectedActivity.WALKING ||
-                                    event.activityType == DetectedActivity.RUNNING
-                                ) {
-                                    if (walkingDetectedStartMs == 0L) {
-                                        walkingDetectedStartMs = now
-                                    }
-                                } else {
-                                    walkingDetectedStartMs = 0L
-                                }
-                                val actName = when (event.activityType) {
-                                    DetectedActivity.IN_VEHICLE -> "Dalam Kenderaan"
-                                    DetectedActivity.ON_BICYCLE -> "Berbasikal"
-                                    DetectedActivity.WALKING -> "Berjalan Kaki"
-                                    DetectedActivity.RUNNING -> "Berlari"
-                                    else -> "Aktiviti Fizikal"
-                                }
-                                if (currentProfile == PowerProfile.STATIONARY_NORMAL ||
-                                    currentProfile == PowerProfile.STATIONARY_LOW_BATTERY
-                                ) {
-                                    AppDiagnosticLogHelper.logWakeupTrigger(
-                                        context = this@LocationTrackingService,
-                                        source = "ActivityRecognition: $actName",
-                                        profileBefore = currentProfile.name
-                                    )
-                                }
-                                lastMovementTimeMs = now
-                                val battery = BatteryHelper.getBatteryStatus(this@LocationTrackingService)
-                                evaluatePowerProfile(now, battery.level, battery.isCharging)
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-            activityTransitionReceiver = receiver
-            ContextCompat.registerReceiver(
-                this,
-                receiver,
-                IntentFilter(ACTION_ACTIVITY_TRANSITION),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-
             val transitions = (WAKEUP_ACTIVITIES + DetectedActivity.STILL).map { activityType ->
                 ActivityTransition.Builder()
                     .setActivityType(activityType)
@@ -650,7 +891,8 @@ class LocationTrackingService : Service(), SensorEventListener {
             }
             val request = ActivityTransitionRequest(transitions)
 
-            val piIntent = Intent(ACTION_ACTIVITY_TRANSITION).setPackage(packageName)
+            // Intent eksplisit ke ActivityTransitionReceiver (sah dengan FLAG_MUTABLE pada Android 14/15)
+            val piIntent = Intent(this, ActivityTransitionReceiver::class.java)
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
             } else {
@@ -659,22 +901,29 @@ class LocationTrackingService : Service(), SensorEventListener {
             val pendingIntent = PendingIntent.getBroadcast(this, 3602, piIntent, flags)
             activityTransitionPendingIntent = pendingIntent
 
-            activityTransitionClient?.requestActivityTransitionUpdates(request, pendingIntent)
-                ?.addOnSuccessListener {
-                    isActivityRecognitionActive = true
-                    val battery = BatteryHelper.getBatteryStatus(this)
-                    evaluatePowerProfile(System.currentTimeMillis(), battery.level, battery.isCharging)
-                }
-                ?.addOnFailureListener {
-                    isActivityRecognitionActive = false
-                }
+            val task = activityTransitionClient?.requestActivityTransitionUpdates(request, pendingIntent)
+            if (task == null) {
+                isActivityRecognitionRequestPending = false
+                return
+            }
+            task.addOnSuccessListener {
+                isActivityRecognitionRequestPending = false
+                isActivityRecognitionActive = true
+                val battery = BatteryHelper.getBatteryStatus(this)
+                evaluatePowerProfile(System.currentTimeMillis(), battery.level, battery.isCharging)
+            }.addOnFailureListener {
+                isActivityRecognitionRequestPending = false
+                isActivityRecognitionActive = false
+            }
         } catch (_: Exception) {
+            isActivityRecognitionRequestPending = false
             isActivityRecognitionActive = false
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun teardownActivityRecognition() {
+        ActivityTransitionReceiver.onTransitionEvents = null
         try {
             activityTransitionPendingIntent?.let { pi ->
                 if (hasActivityRecognitionPermission()) {
@@ -682,12 +931,11 @@ class LocationTrackingService : Service(), SensorEventListener {
                 }
                 pi.cancel()
             }
-            activityTransitionReceiver?.let { unregisterReceiver(it) }
         } catch (_: Exception) {
         } finally {
             activityTransitionPendingIntent = null
-            activityTransitionReceiver = null
             isActivityRecognitionActive = false
+            isActivityRecognitionRequestPending = false
         }
     }
 
@@ -704,7 +952,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                         setupActivityRecognition()
                     }
                     evaluatePowerProfile(now, battery.level, battery.isCharging)
-                    lastUploadedLocation?.let { stationaryLoc ->
+                    lastAnchorLocation?.let { stationaryLoc ->
                         evaluateExtendedUnscheduledStop(stationaryLoc, now)
                     }
                 }
@@ -715,7 +963,9 @@ class LocationTrackingService : Service(), SensorEventListener {
                 }
 
                 if (OfflineRouteQueueHelper.isNetworkAvailable(this@LocationTrackingService)) {
-                    if (uploadMutex.tryLock()) {
+                    if (pendingLiveUpload != null) {
+                        drainPendingLiveUploadAsync()
+                    } else if (uploadMutex.tryLock()) {
                         try {
                             locationRepository.flushOfflineRouteQueue(this@LocationTrackingService)
                         } finally {
@@ -737,12 +987,17 @@ class LocationTrackingService : Service(), SensorEventListener {
                 isCharging = isCharging
             )
 
+            if (isStationary) {
+                isInStationaryTripBreak = true
+            }
+
             if (targetProfile != currentProfile) {
                 currentProfile = targetProfile
                 if (targetProfile == PowerProfile.STATIONARY_NORMAL ||
                     targetProfile == PowerProfile.STATIONARY_LOW_BATTERY
                 ) {
                     lastEnteredStationaryMs = now
+                    isInStationaryTripBreak = true
                 }
                 restartLocationUpdates()
             }
@@ -786,9 +1041,7 @@ class LocationTrackingService : Service(), SensorEventListener {
         val statePrefs = getSharedPreferences("keluargamy360_zone_state", Context.MODE_PRIVATE)
         val cooldownPrefs = getSharedPreferences("keluargamy360_geofence_cooldown", Context.MODE_PRIVATE)
         val distanceResult = FloatArray(1)
-        val userName = FirebaseAuth.getInstance().currentUser?.displayName?.takeIf { it.isNotBlank() }
-            ?: secureStorage.getCachedUserName()
-            ?: "Ahli Keluarga"
+        val userName = resolveUserName()
 
         for (place in allPlaces) {
             Location.distanceBetween(
@@ -839,7 +1092,7 @@ class LocationTrackingService : Service(), SensorEventListener {
                     }
                     showZoneNotification("Kemas Kini Zon: ${place.name}", localMsg)
                     serviceScope.launch {
-                        withTimeoutOrNull(4500L) {
+                        withTimeoutOrNull(6_000L) {
                             locationRepository.postFamilyAlert(
                                 type = "GEOFENCE",
                                 message = familyMsg
@@ -852,18 +1105,17 @@ class LocationTrackingService : Service(), SensorEventListener {
     }
 
     private fun showDriverStopPreWarningNotification(minsStopped: Int, thresholdMinutes: Int) {
-        if (ActivityCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) return
+        if (!PermissionHelper.hasNotificationPermission(this)) return
+        NotificationSoundHelper.ensureSafetyAlertChannel(this)
 
-        val openIntent = Intent(this, MainActivity::class.java)
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val openPendingIntent = PendingIntent.getActivity(
             this,
             STOP_WARNING_NOTIF_ID,
             openIntent,
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val snoozeIntent = Intent(ACTION_SNOOZE_STOP_ALERT).setPackage(packageName)
@@ -874,11 +1126,17 @@ class LocationTrackingService : Service(), SensorEventListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(this, NotificationSoundHelper.getGeofenceChannelId(this))
+        val notification = NotificationCompat.Builder(this, NotificationSoundHelper.CHANNEL_SAFETY_ALERT_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_map)
             .setContentTitle("Semakan Berhenti ($minsStopped Minit)")
-            .setContentText("Berhenti di luar zon selamat. Keluarga dimaklumkan pada minit ke-$thresholdMinutes.")
+            .setContentText("Berhenti di luar zon selamat. Keluarga dimaklumkan jika tiada maklum balas (minit ke-$thresholdMinutes).")
+            .setStyle(
+                NotificationCompat.BigTextStyle().bigText(
+                    "Berhenti di luar zon selamat. Keluarga akan dimaklumkan pada minit ke-$thresholdMinutes. Tekan 'Singgah Sekejap (+30m)' jika anda selamat."
+                )
+            )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setAutoCancel(true)
             .setContentIntent(openPendingIntent)
             .addAction(
@@ -888,22 +1146,23 @@ class LocationTrackingService : Service(), SensorEventListener {
             )
             .build()
 
-        NotificationManagerCompat.from(this).notify(STOP_WARNING_NOTIF_ID, notification)
+        try {
+            NotificationManagerCompat.from(this).notify(STOP_WARNING_NOTIF_ID, notification)
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun showZoneNotification(title: String, body: String) {
-        if (ActivityCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) return
+        if (!PermissionHelper.hasNotificationPermission(this)) return
 
-        val openIntent = Intent(this, MainActivity::class.java)
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val pendingIntent = PendingIntent.getActivity(
             this,
             title.hashCode(),
             openIntent,
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val soundUri = NotificationSoundHelper.getGeofenceSoundUri(this)
@@ -922,7 +1181,10 @@ class LocationTrackingService : Service(), SensorEventListener {
         }
         val notification = builder.build()
 
-        NotificationManagerCompat.from(this).notify(title.hashCode(), notification)
+        try {
+            NotificationManagerCompat.from(this).notify(title.hashCode(), notification)
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun updateSensorState(enable: Boolean) {
@@ -945,13 +1207,21 @@ class LocationTrackingService : Service(), SensorEventListener {
         val wasDrivingTrip = currentTripDistanceMeters >= 2000f || currentTripPeakSpeedKmh >= 35f
         if (!wasDrivingTrip) return
 
-        if (walkingDetectedStartMs > 0L && (now - walkingDetectedStartMs) >= 30_000L) {
+        // Hitung jumlah masa berjalan kaki terkumpul (termasuk sesi sedang berjalan)
+        val ongoingWalkMs = if (walkingDetectedStartMs > 0L) (now - walkingDetectedStartMs).coerceAtLeast(0L) else 0L
+        if (walkingDetectedStartMs == 0L && lastWalkingUpdateMs > 0L && (now - lastWalkingUpdateMs) > 300_000L) {
+            accumulatedWalkingMs = 0L
+        }
+        val totalWalkingMs = accumulatedWalkingMs + ongoingWalkMs
+        if (totalWalkingMs >= 30_000L) {
             currentTripDistanceMeters = 0f
             currentTripPeakSpeedKmh = 0f
             sentStopWarningToDriver = false
+            driverPreWarningSentAtMs = 0L
             sentExtendedStopToFamily = false
             stopAlertExtraDelayMs = 0L
             walkingDetectedStartMs = 0L
+            accumulatedWalkingMs = 0L
             NotificationManagerCompat.from(this).cancel(STOP_WARNING_NOTIF_ID)
             AppDiagnosticLogHelper.logServiceLifecycle(
                 context = this,
@@ -979,43 +1249,62 @@ class LocationTrackingService : Service(), SensorEventListener {
             currentTripDistanceMeters = 0f
             currentTripPeakSpeedKmh = 0f
             sentStopWarningToDriver = false
+            driverPreWarningSentAtMs = 0L
             sentExtendedStopToFamily = false
             stopAlertExtraDelayMs = 0L
             return
         }
 
-        if (!sentStopWarningToDriver && stationaryMs in driverPreWarnMs until thresholdMs) {
+        // Sentiasa beri amaran awal kepada pemandu dahulu walaupun Doze melangkau terus melepasi thresholdMs
+        if (!sentStopWarningToDriver) {
             sentStopWarningToDriver = true
+            driverPreWarningSentAtMs = now
             val minsStopped = (stationaryMs / 60_000L).toInt()
-            showDriverStopPreWarningNotification(minsStopped, effectiveThresholdMinutes)
+            val notifyAtMinute = max(effectiveThresholdMinutes, minsStopped + 3)
+            showDriverStopPreWarningNotification(minsStopped, notifyAtMinute)
             return
         }
 
+        // Pastikan pemandu diberi sekurang-kurangnya 3 minit untuk menekan 'Singgah Sekejap (+30m)'
+        val driverGraceElapsed = (now - driverPreWarningSentAtMs) >= DRIVER_PREWARN_MIN_GRACE_MS
         if (!sentExtendedStopToFamily &&
+            !sendingExtendedStopToFamily &&
             stationaryMs >= thresholdMs &&
+            driverGraceElapsed &&
             (now - lastExtendedStopAlertMs) >= 3_600_000L
         ) {
-            sentExtendedStopToFamily = true
-            lastExtendedStopAlertMs = now
+            sendingExtendedStopToFamily = true
             val actualMinsStopped = (stationaryMs / 60_000L).toInt()
-            val userName = FirebaseAuth.getInstance().currentUser?.displayName?.takeIf { it.isNotBlank() }
-                ?: secureStorage.getCachedUserName()
-                ?: "Ahli Keluarga"
-            val coordsText = String.format(java.util.Locale.US, "%.4f, %.4f", loc.latitude, loc.longitude)
+            val userName = resolveUserName()
+            val coordsText = String.format(Locale.US, "%.4f, %.4f", loc.latitude, loc.longitude)
+            val tripKmSnapshot = currentTripDistanceMeters / 1000f
             val msg = "Info Perjalanan: $userName berhenti selama $actualMinsStopped minit di luar zon selamat ($coordsText). Sila semak jika perlu."
 
-            AppDiagnosticLogHelper.logServiceLifecycle(
-                context = this,
-                eventTitle = "Amaran Berhenti Lama Dihantar ($actualMinsStopped minit)",
-                extraDetail = "Koordinat: $coordsText | Jarak perjalanan sebelum berhenti: ${String.format(java.util.Locale.US, "%.1f km", currentTripDistanceMeters / 1000f)}"
-            )
-
             serviceScope.launch {
-                withTimeoutOrNull(4500L) {
-                    locationRepository.postFamilyAlert(
-                        type = "STOP_ALERT",
-                        message = msg
-                    )
+                try {
+                    val res = withTimeoutOrNull(6_000L) {
+                        locationRepository.postFamilyAlert(
+                            type = "STOP_ALERT",
+                            message = msg
+                        )
+                    }
+                    if (res?.isSuccess == true) {
+                        sentExtendedStopToFamily = true
+                        lastExtendedStopAlertMs = System.currentTimeMillis()
+                        AppDiagnosticLogHelper.logServiceLifecycle(
+                            context = this@LocationTrackingService,
+                            eventTitle = "Amaran Berhenti Lama Dihantar ($actualMinsStopped minit)",
+                            extraDetail = "Koordinat: $coordsText | Jarak perjalanan sebelum berhenti: ${String.format(Locale.US, "%.1f km", tripKmSnapshot)}"
+                        )
+                    } else {
+                        AppDiagnosticLogHelper.logSyncIssue(
+                            context = this@LocationTrackingService,
+                            operation = "Amaran Berhenti Lama",
+                            reason = res?.exceptionOrNull()?.message ?: "Tiada internet / tamat tempoh, akan cuba semula"
+                        )
+                    }
+                } finally {
+                    sendingExtendedStopToFamily = false
                 }
             }
         }
@@ -1080,23 +1369,30 @@ class LocationTrackingService : Service(), SensorEventListener {
         if (!isActivityRecognitionActive && hasActivityRecognitionPermission()) {
             setupActivityRecognition()
         }
+
         val battery = BatteryHelper.getBatteryStatus(this)
         val now = System.currentTimeMillis()
-        currentProfile = resolveTargetProfile(
-            isStationary = false,
-            batteryLevel = battery.level,
-            isCharging = battery.isCharging
-        )
+
         if (!hasLoggedServiceStart) {
             hasLoggedServiceStart = true
             lastDriftFlushTimeMs = now
+            synchronized(profileLock) {
+                currentProfile = resolveTargetProfile(
+                    isStationary = false,
+                    batteryLevel = battery.level,
+                    isCharging = battery.isCharging
+                )
+                restartLocationUpdates()
+            }
             AppDiagnosticLogHelper.logServiceLifecycle(
                 context = this,
                 eventTitle = "Servis Penjejakan GPS Dimulakan",
                 extraDetail = "Profil awal: ${currentProfile.name} | Rangkaian: ${AppDiagnosticLogHelper.detectNetworkMode(this)}"
             )
+        } else {
+            // Servis sudah berjalan: kekalkan profil semasa dan elak pendaftaran permintaan lokasi berganda
+            evaluatePowerProfile(now, battery.level, battery.isCharging)
         }
-        startLocationUpdates()
         return START_STICKY
     }
 
@@ -1138,12 +1434,14 @@ class LocationTrackingService : Service(), SensorEventListener {
     }
 
     private fun buildNotification(): Notification {
-        val openAppIntent = Intent(this, MainActivity::class.java)
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val pendingIntent = PendingIntent.getActivity(
             this,
             0,
             openAppIntent,
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         return NotificationCompat.Builder(this, KeluargaApp.CHANNEL_TRACKING_ID)
@@ -1194,7 +1492,6 @@ class LocationTrackingService : Service(), SensorEventListener {
     companion object {
         private const val NOTIFICATION_ID = 3601
         private const val STOP_WARNING_NOTIF_ID = 3605
-        private const val ACTION_ACTIVITY_TRANSITION = "com.muzrc.keluargamy360.ACTION_ACTIVITY_TRANSITION"
         private const val ACTION_SNOOZE_STOP_ALERT = "com.muzrc.keluargamy360.ACTION_SNOOZE_STOP_ALERT"
         private const val IDLE_THRESHOLD_MS = 120_000L              // Masuk mod tidur selepas 2 minit pegun
         private const val STATIONARY_COOLDOWN_MS = 30_000L          // Tempoh bertenang 30s selepas masuk mod tidur
@@ -1203,6 +1500,9 @@ class LocationTrackingService : Service(), SensorEventListener {
         private const val HEARTBEAT_LOW_BATTERY_MS = 600_000L       // Hantar status pegun setiap 10 minit (<20%)
         private const val ACTIVE_VIEWING_MAX_MS = 600_000L          // Had maksimum Active Viewing: 10 minit
         private const val DRIFT_FLUSH_INTERVAL_MS = 1_800_000L      // Rekod ringkasan tapisan GPS setiap 30 minit
+        private const val DRIVER_PREWARN_MIN_GRACE_MS = 180_000L    // Minimum 3 minit antara amaran pemandu & keluarga
+        private const val INITIAL_FALLBACK_WAIT_MS = 15_000L        // Tunggu 15s sebelum terima anchor awal >35m
+        private const val INITIAL_FALLBACK_MAX_ACCURACY_M = 100f    // Had maksimum ralat anchor awal sandaran
         private const val MIN_DISPLACEMENT_METERS = 25f             // Abaikan getaran GPS bawah 25 meter
         private const val MAX_GPS_ACCURACY_METERS = 35f             // Tapis bacaan GPS kurang tepat (> 35m)
         private const val MAX_FIX_AGE_MS = 30_000L                  // Abaikan bacaan GPS lama/basi (> 30s)
