@@ -1,6 +1,6 @@
 {
-  "latestVersion": "2.2.6",
-  "versionCode": 226,
-  "releaseNotes": "- Proses kemas kini aplikasi kini lebih lancar dan tidak terganggu walaupun skrin telefon terpadam semasa memuat turun.\n- Memperbaiki masalah aplikasi menjadi perlahan atau membeku ketika kemas kini berjalan.\n- Paparan dan reka bentuk untuk proses kemas kini telah dipertingkatkan agar lebih mudah digunakan.",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.2.6/KeluargaMY360-v2.2.6-signed.apk"
+  "latestVersion": "2.3.0",
+  "versionCode": 230,
+  "releaseNotes": "- Peningkatan tahap keselamatan data peribadi anda bagi melindungi maklumat keluarga dengan lebih baik.\n- Penambahbaikan pada fungsi amaran SOS untuk memastikan deringan kecemasan beroperasi dengan lebih lancar dan pantas.\n- Memperbaiki masalah sistem notifikasi agar pesanan penting sampai kepada anda tanpa terlepas.",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.3.0/KeluargaMY360-v2.3.0-signed.apk"
 }
