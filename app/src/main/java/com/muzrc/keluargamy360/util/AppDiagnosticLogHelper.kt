@@ -6,6 +6,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +50,7 @@ object AppDiagnosticLogHelper {
     private const val TRIP_FILE_NAME = "log_perjalanan_harian.txt"
     private const val PREFS_NAME = "keluargamy360_diagnostic_prefs"
     private const val MAX_LINES = 350
+    private const val MAX_THROTTLE_KEYS = 100
 
     private val fileLock = Any()
     private val tripLock = Any()
@@ -59,8 +61,8 @@ object AppDiagnosticLogHelper {
         SupervisorJob() + Dispatchers.IO.limitedParallelism(1)
     )
 
-    // Penampan kadar (rate-limit) supaya log tidak berulang terlalu kerap
-    private val lastLogByKey = mutableMapOf<String, Long>()
+    // Penampan kadar (rate-limit) berasaskan jam monotonik supaya kalis perubahan jam NTP
+    private val lastLogElapsedByKey = mutableMapOf<String, Long>()
     private var discardedDriftCountSinceLastFlush = 0
     private var lastDriftMaxAccuracy = 0f
 
@@ -69,6 +71,22 @@ object AppDiagnosticLogHelper {
 
     private fun dayKeyFmt(): SimpleDateFormat =
         SimpleDateFormat("yyyy-MM-dd", Locale.US)
+
+    private fun shouldThrottleAndMark(throttleKey: String, minIntervalMs: Long): Boolean {
+        if (minIntervalMs <= 0L) return false
+        val nowElapsed = SystemClock.elapsedRealtime()
+        synchronized(throttleLock) {
+            val last = lastLogElapsedByKey[throttleKey]
+            if (last != null && (nowElapsed - last) < minIntervalMs) {
+                return true
+            }
+            if (lastLogElapsedByKey.size >= MAX_THROTTLE_KEYS) {
+                lastLogElapsedByKey.clear()
+            }
+            lastLogElapsedByKey[throttleKey] = nowElapsed
+            return false
+        }
+    }
 
     fun detectNetworkMode(context: Context): String {
         return try {
@@ -100,15 +118,11 @@ object AppDiagnosticLogHelper {
         throttleKey: String? = null,
         minIntervalMs: Long = 0L
     ) {
-        val now = System.currentTimeMillis()
         if (throttleKey != null && minIntervalMs > 0L) {
-            synchronized(throttleLock) {
-                val last = lastLogByKey[throttleKey] ?: 0L
-                if (now - last < minIntervalMs) return
-                lastLogByKey[throttleKey] = now
-            }
+            if (shouldThrottleAndMark(throttleKey, minIntervalMs)) return
         }
 
+        val wallNow = System.currentTimeMillis()
         val appContext = context.applicationContext
         val cleanTitle = title.replace("\n", " ").trim()
         val cleanDetail = detail.replace("\n", " ").trim()
@@ -116,7 +130,7 @@ object AppDiagnosticLogHelper {
         // Lakukan penulisan cakera di luar Main thread bagi mengelakkan jank / ANR
         logWriteScope.launch {
             try {
-                val ts = dateTimeFmt().format(Date(now))
+                val ts = dateTimeFmt().format(Date(wallNow))
                 val line = if (cleanDetail.isNotEmpty()) {
                     "[$ts] [${category.tag}] $cleanTitle | $cleanDetail"
                 } else {
@@ -130,17 +144,16 @@ object AppDiagnosticLogHelper {
         }
     }
 
-    // 1. Log Penyelarasan & Barisan Luar Talian
+    // 1. Log Penyelarasan & Barisan Luar Talian (semak throttle dulu sebelum baca fail JSON barisan)
     fun logSyncIssue(context: Context, operation: String, reason: String) {
+        if (shouldThrottleAndMark("sync_issue_$operation", 300_000L)) return
         val netMode = detectNetworkMode(context)
-        val queueCount = OfflineRouteQueueHelper.peekAll(context).size
+        val queueCount = runCatching { OfflineRouteQueueHelper.peekAll(context).size }.getOrDefault(0)
         logEvent(
             context = context,
             category = DiagnosticCategory.SYNC,
             title = "Muat Naik Ditangguh ($operation)",
-            detail = "Punca: $reason | Rangkaian: $netMode | Barisan luar talian: $queueCount titik",
-            throttleKey = "sync_issue_$operation",
-            minIntervalMs = 300_000L // Maksimum 1 kali setiap 5 minit untuk isu sama
+            detail = "Punca: $reason | Rangkaian: $netMode | Barisan luar talian: $queueCount titik"
         )
     }
 
@@ -227,6 +240,11 @@ object AppDiagnosticLogHelper {
     ) {
         if (!distanceMeters.isFinite() || distanceMeters <= 0f || distanceMeters > 5000f) return
         val safeSpeedKmh = if (speedKmh.isFinite()) speedKmh.coerceIn(0f, 190f) else 0f
+        val safeElapsedSec = if (elapsedSeconds.isFinite()) {
+            elapsedSeconds.toLong().coerceIn(1L, 120L)
+        } else {
+            1L
+        }
         val appContext = context.applicationContext
 
         synchronized(tripLock) {
@@ -234,12 +252,14 @@ object AppDiagnosticLogHelper {
                 val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 val todayKey = rolloverDayIfNeededLocked(appContext, prefs)
 
+                val existingDistM = prefs.getFloat("trip_dist_m", 0f)
+                    .takeIf { it.isFinite() && it >= 0f } ?: 0f
                 val existingMaxSpd = prefs.getFloat("trip_max_spd", 0f)
-                    .takeIf { it.isFinite() && it <= 190f } ?: 0f
-                val curDistM = prefs.getFloat("trip_dist_m", 0f) + distanceMeters
+                    .takeIf { it.isFinite() && it in 0f..190f } ?: 0f
+                val curDistM = existingDistM + distanceMeters
                 val curMaxSpd = max(existingMaxSpd, safeSpeedKmh)
-                val curSec = prefs.getLong("trip_moving_sec", 0L) + elapsedSeconds.toLong().coerceIn(1L, 120L)
-                val curTrips = prefs.getInt("trip_count", 0) + if (isNewTripStart) 1 else 0
+                val curSec = prefs.getLong("trip_moving_sec", 0L).coerceAtLeast(0L) + safeElapsedSec
+                val curTrips = prefs.getInt("trip_count", 0).coerceAtLeast(0) + if (isNewTripStart) 1 else 0
 
                 prefs.edit()
                     .putString("trip_day_key", todayKey)
@@ -258,14 +278,16 @@ object AppDiagnosticLogHelper {
         synchronized(tripLock) {
             val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val todayKey = rolloverDayIfNeededLocked(appContext, prefs)
+            val safeDistM = prefs.getFloat("trip_dist_m", 0f)
+                .takeIf { it.isFinite() && it >= 0f } ?: 0f
             val safeMaxSpd = prefs.getFloat("trip_max_spd", 0f)
-                .takeIf { it.isFinite() && it <= 190f } ?: 0f
+                .takeIf { it.isFinite() && it in 0f..190f } ?: 0f
             return DailyTripSummary(
                 dateKey = todayKey,
-                distanceKm = prefs.getFloat("trip_dist_m", 0f) / 1000f,
+                distanceKm = safeDistM / 1000f,
                 maxSpeedKmh = safeMaxSpd,
-                movingSeconds = prefs.getLong("trip_moving_sec", 0L),
-                tripCount = prefs.getInt("trip_count", 0)
+                movingSeconds = prefs.getLong("trip_moving_sec", 0L).coerceAtLeast(0L),
+                tripCount = prefs.getInt("trip_count", 0).coerceAtLeast(0)
             )
         }
     }
@@ -294,11 +316,13 @@ object AppDiagnosticLogHelper {
         val todayKey = dayKeyFmt().format(Date())
         val storedDay = prefs.getString("trip_day_key", todayKey) ?: todayKey
         if (storedDay != todayKey) {
-            val prevDistKm = prefs.getFloat("trip_dist_m", 0f) / 1000f
+            val prevDistM = prefs.getFloat("trip_dist_m", 0f)
+                .takeIf { it.isFinite() && it >= 0f } ?: 0f
+            val prevDistKm = prevDistM / 1000f
             val prevMaxSpd = prefs.getFloat("trip_max_spd", 0f)
-                .takeIf { it.isFinite() && it <= 190f } ?: 0f
-            val prevSec = prefs.getLong("trip_moving_sec", 0L)
-            val prevTrips = prefs.getInt("trip_count", 0)
+                .takeIf { it.isFinite() && it in 0f..190f } ?: 0f
+            val prevSec = prefs.getLong("trip_moving_sec", 0L).coerceAtLeast(0L)
+            val prevTrips = prefs.getInt("trip_count", 0).coerceAtLeast(0)
             prefs.edit()
                 .putString("trip_day_key", todayKey)
                 .putFloat("trip_dist_m", 0f)
@@ -366,21 +390,25 @@ object AppDiagnosticLogHelper {
 
         // Penulisan atomik melalui fail sementara supaya log tidak hilang jika proses terhenti
         tmpFile.writeText(payload)
-        val moved = try {
-            Files.move(
-                tmpFile.toPath(),
-                file.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE
-            )
-            true
-        } catch (_: Exception) {
+        val moved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
-                Files.move(tmpFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                Files.move(
+                    tmpFile.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
                 true
             } catch (_: Exception) {
-                tmpFile.renameTo(file)
+                try {
+                    Files.move(tmpFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    true
+                } catch (_: Exception) {
+                    tmpFile.renameTo(file)
+                }
             }
+        } else {
+            tmpFile.renameTo(file)
         }
         if (!moved) {
             file.writeText(payload)
@@ -449,7 +477,11 @@ object AppDiagnosticLogHelper {
 
     fun clearLogs(context: Context) {
         synchronized(throttleLock) {
-            lastLogByKey.clear()
+            lastLogElapsedByKey.clear()
+        }
+        synchronized(driftLock) {
+            discardedDriftCountSinceLastFlush = 0
+            lastDriftMaxAccuracy = 0f
         }
         synchronized(fileLock) {
             try {
@@ -502,6 +534,7 @@ object AppDiagnosticLogHelper {
                     put(MediaStore.Downloads.DISPLAY_NAME, exportName)
                     put(MediaStore.Downloads.MIME_TYPE, "text/plain")
                     put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -512,17 +545,31 @@ object AppDiagnosticLogHelper {
                         ?: throw IllegalStateException("Gagal membuka aliran output Downloads.")
                     out.use { stream ->
                         stream.write(content.toByteArray(Charsets.UTF_8))
+                        stream.flush()
                     }
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
                 } catch (writeErr: Exception) {
                     // Padam entri 0-byte jika penulisan gagal di tengah jalan
                     runCatching { resolver.delete(uri, null, null) }
                     return Result.failure(writeErr)
                 }
             } else {
-                @Suppress("DEPRECATION")
-                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                if (!downloadsDir.exists()) downloadsDir.mkdirs()
-                File(downloadsDir, exportName).writeText(content)
+                val publicWritten = runCatching {
+                    @Suppress("DEPRECATION")
+                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                    File(downloadsDir, exportName).writeText(content)
+                }.isSuccess
+
+                if (!publicWritten) {
+                    val fallbackDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                        ?: context.filesDir
+                    if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                    File(fallbackDir, exportName).writeText(content)
+                }
             }
 
             Result.success(exportName)

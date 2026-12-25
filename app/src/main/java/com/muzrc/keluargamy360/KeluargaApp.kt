@@ -20,18 +20,20 @@ class KeluargaApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        FirebaseApp.initializeApp(this)
+        runCatching { FirebaseApp.initializeApp(this) }
         configureFirestoreCache()
 
-        MapLibre.getInstance(this)
+        runCatching { MapLibre.getInstance(this) }
         configureMapLibreCache()
 
-        NotificationSoundHelper.ensureAllChannels(this)
-        ApkUpdateInstaller.syncPendingDownload(
-            context = this,
-            autoLaunchIfReady = false,
-            isForegroundContext = false
-        )
+        runCatching { NotificationSoundHelper.ensureAllChannels(this) }
+        runCatching {
+            ApkUpdateInstaller.syncPendingDownload(
+                context = this,
+                autoLaunchIfReady = false,
+                isForegroundContext = false
+            )
+        }
     }
 
     private fun configureFirestoreCache() {

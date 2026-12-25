@@ -14,11 +14,13 @@ import com.google.android.gms.location.ActivityTransitionResult
 class ActivityTransitionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent == null || !ActivityTransitionResult.hasResult(intent)) return
-        val result = ActivityTransitionResult.extractResult(intent) ?: return
+        if (intent == null) return
+        val hasResult = runCatching { ActivityTransitionResult.hasResult(intent) }.getOrDefault(false)
+        if (!hasResult) return
+        val result = runCatching { ActivityTransitionResult.extractResult(intent) }.getOrNull() ?: return
         val events = result.transitionEvents
         if (events.isEmpty()) return
-        onTransitionEvents?.invoke(events)
+        runCatching { onTransitionEvents?.invoke(events) }
     }
 
     companion object {

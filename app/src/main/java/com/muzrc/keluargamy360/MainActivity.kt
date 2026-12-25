@@ -14,7 +14,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        ApkUpdateInstaller.handleInstallIntent(this, intent)
+        runCatching { ApkUpdateInstaller.handleInstallIntent(this, intent) }
         setContent {
             KeluargaMY360Theme {
                 AppNavigation()
@@ -24,16 +24,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        ApkUpdateInstaller.syncPendingDownload(
-            context = this,
-            autoLaunchIfReady = true,
-            isForegroundContext = true
-        )
+        runCatching {
+            ApkUpdateInstaller.syncPendingDownload(
+                context = this,
+                autoLaunchIfReady = true,
+                isForegroundContext = true
+            )
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        ApkUpdateInstaller.handleInstallIntent(this, intent)
+        runCatching { ApkUpdateInstaller.handleInstallIntent(this, intent) }
     }
 }

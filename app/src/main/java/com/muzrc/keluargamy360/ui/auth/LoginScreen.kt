@@ -1,8 +1,12 @@
 package com.muzrc.keluargamy360.ui.auth
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -13,16 +17,26 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.muzrc.keluargamy360.data.model.User
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @Composable
 fun LoginScreen(
@@ -32,13 +46,16 @@ fun LoginScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
 
-    var email by remember { mutableStateOf("") }
+    // Emel disimpan dalam rememberSaveable; kata laluan kekal dalam RAM sahaja
+    var email by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.authenticatedUser) {
         uiState.authenticatedUser?.let { user ->
+            viewModel.consumeAuthenticatedUser()
             onLoginSuccess(user)
         }
     }
@@ -50,6 +67,8 @@ fun LoginScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .systemBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -90,12 +109,19 @@ fun LoginScreen(
             OutlinedTextField(
                 value = email,
                 onValueChange = {
-                    email = it
+                    email = it.take(100)
                     viewModel.clearError()
                 },
+                enabled = !uiState.isLoading,
                 label = { Text("Alamat Emel") },
                 leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Email,
+                    imeAction = ImeAction.Next
+                ),
+                keyboardActions = KeyboardActions(
+                    onNext = { focusManager.moveFocus(FocusDirection.Down) }
+                ),
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -106,9 +132,10 @@ fun LoginScreen(
             OutlinedTextField(
                 value = password,
                 onValueChange = {
-                    password = it
+                    password = it.take(128)
                     viewModel.clearError()
                 },
+                enabled = !uiState.isLoading,
                 label = { Text("Kata Laluan") },
                 leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
                 trailingIcon = {
@@ -120,7 +147,16 @@ fun LoginScreen(
                     }
                 },
                 visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        focusManager.clearFocus()
+                        viewModel.loginWithEmail(email, password)
+                    }
+                ),
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -140,7 +176,10 @@ fun LoginScreen(
             Spacer(modifier = Modifier.height(20.dp))
 
             Button(
-                onClick = { viewModel.loginWithEmail(email, password) },
+                onClick = {
+                    focusManager.clearFocus()
+                    viewModel.loginWithEmail(email, password)
+                },
                 enabled = !uiState.isLoading,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
@@ -172,7 +211,11 @@ fun LoginScreen(
             }
 
             OutlinedButton(
-                onClick = { viewModel.loginWithGoogle(context) },
+                onClick = {
+                    focusManager.clearFocus()
+                    val activityCtx = context.findActivity() ?: context
+                    viewModel.loginWithGoogle(activityCtx)
+                },
                 enabled = !uiState.isLoading,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
@@ -192,7 +235,13 @@ fun LoginScreen(
                     text = "Belum mempunyai akaun?",
                     style = MaterialTheme.typography.bodyMedium
                 )
-                TextButton(onClick = onNavigateToRegister) {
+                TextButton(
+                    enabled = !uiState.isLoading,
+                    onClick = {
+                        viewModel.clearError()
+                        onNavigateToRegister()
+                    }
+                ) {
                     Text("Daftar Sekarang", fontWeight = FontWeight.Bold)
                 }
             }

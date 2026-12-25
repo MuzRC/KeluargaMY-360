@@ -1,32 +1,37 @@
-KELUARGAMY-360 — STATUS KEMAS KINI FASA 5 (5A + 5B)
+KELUARGAMY-360 — STATUS KEMAS KINI PROJEK (FASA 1 - FASA 6 SELESAI)
 Tarikh: 2026-12-25
-Audit: 54 Pusingan Semakan Mendalam (Selesai)
 
-RINGKASAN FASA 5A (TERAS PETA, GEOFENCE & VIEWMODEL):
-1. SafePlace.kt
-   - Tambah @IgnoreExtraProperties & @get/@set:PropertyName("isPrivate") untuk keserasian penuh R8 & Firestore.
-2. GeofenceManagerHelper.kt (Fail Baharu)
-   - Enjin pusat pendaftaran & pembersihan geofence dengan Mutex, semakan tandatangan elak reset berulang, penapisan koordinat/jejari ketat (had 95 zon), dan pemangkasan kunci zon lama.
-3. GeofenceReceiver.kt
-   - Semakan sesi aktif & status GPS sebelum memproses siaran, keutamaan padanan placeId, kunci synchronized + .commit() kalis jam NTP berundur, hantaran selari bawah had ANR 7.5s, ID notifikasi terasing (15000..18999), BigTextStyle & VISIBILITY_PUBLIC.
-4. BootReceiver.kt
-   - Daftar semula semua zon selamat daripada SecureStorage selepas boot atau kemas kini APK secara berasingan daripada ralat FGS OEM, serta bersihkan geofence jika sesi tiada atau GPS dijeda.
-5. MapMarkerHelper.kt
-   - Lukis zon selamat mengikut poligon geografi meter sebenar (48 bucu tertutup) + titik pusat + lencana bitmap zon (minZoom 12f, serasi mod Satelit tanpa glyphs).
-   - Hitbox sentuhan pin ahli simetri ±18dp berskala ketumpatan skrin, status pin segerak (Aktif / Bergerak / Luar Talian / Menunggu), penapisan koordinat NaN/(0.0,0.0), dan pembersihan tekstur lama.
-6. MapViewModel.kt
-   - Pendengar masa nyata families/{familyId} tanpa spam bacaan profil ahli, nyahsulit lokasi bebas sekatan 2.5s, Geocoder API 33+ tak menyekat (tampal alamat tanpa tindih koordinat baharu & mesra VPN).
-   - Muat turun peta luar talian pada Dispatchers.Main dengan kemajuan sebenar & butang batal, sandaran GPS FusedLocation untuk SOS, deringan/hentian SOS dalam aplikasi, rollback nama akaun jika pelayan gagal, serta pembersihan penuh sebelum keluar keluarga/log keluar.
+RINGKASAN FASA 6A (MANIFEST, PERMULAAN APLIKASI & UTILITI TERAS):
+1. AndroidManifest.xml
+   - Tambah blok <queries> 12 pakej OEM (Realme/Oppo/Oplus/Xiaomi/Vivo/Samsung/Huawei/OnePlus/Asus) untuk Android 11-15 dan kebenaran GMS ACTIVITY_RECOGNITION untuk Android 9.
+2. KeluargaApp.kt & MainActivity.kt
+   - Balut inisialisasi Firebase, MapLibre, saluran notifikasi dan ApkUpdateInstaller dengan runCatching supaya proses latar belakang (BootReceiver/GeofenceReceiver) tidak jatuh oleh ralat OEM.
+3. ActivityTransitionReceiver.kt
+   - Balut hasResult, extractResult dan callback dengan runCatching.
+4. BatteryHelper.kt
+   - Guna applicationContext (elak ReceiverCallNotAllowedException), sandaran BATTERY_PROPERTY_CAPACITY, semakan EXTRA_PLUGGED bagi status penuh, serta had 0..100.
+5. PermissionHelper.kt
+   - Laluan Auto-Lancar moden Realme/Oppo (com.oplus.battery, com.coloros.oppoguardelf), semak exported != false, Locale.US, as? PowerManager, dan FLAG_ACTIVITY_NEW_TASK.
+6. NotificationSoundHelper.kt
+   - Selesai pepijat pilihan Senyap pada bunyi SOS (penanda __SILENT__), semakan kebolehbacaan URI audio tersuai, serta perlindungan delete/create channel.
+7. RoadDistanceHelper.kt
+   - Lempar semula CancellationException (elak tatalan UI aktifkan backoff OSRM), tukar ke jam monotonik elapsedRealtime, cache penuh 2 minit bagi NoRoute (merentas laut), had masa 5.5s, salinan selamat elak TimSort, dan ambang < 999.5f.
+8. AppDiagnosticLogHelper.kt
+   - Semak throttle elapsedRealtime sebelum baca JSON barisan luar talian, lindungi NaN, semakan API 26 pada Files.move, kosongkan pembilang drift dalam clearLogs(), serta IS_PENDING MediaStore + sandaran eksport Android 9.
 
-RINGKASAN FASA 5B (UI PETA, ZON & PAPAN PEMUKA):
-7. MemberCard.kt
-   - Pemasa berpusat nowMs (tiada 1970/57 tahun), 3 status jelas (Aktif / Luar Talian / Menunggu), avatar huruf awal sandaran di belakang AsyncImage, penapisan koordinat sebelum kira jarak, dan buang garisan hairline 0.dp.
-8. MapScreen.kt
-   - Kitaran hayat MapView lengkap (onCreate sekali sebelum getMapAsync, batal animator semasa ON_PAUSE, simpan & pulih kamera merentas tab), buang SecureStorage dari benang UI, elak Zeno crawl animasi pin, kamera bingkai laluan 7 hari dengan bar kemajuan, dialog pengesahan keluarkan ahli, dan semakan kebenaran sekali per sesi.
-9. PlacesScreen.kt
-   - Peta mini dialog kalis rampasan tatalan menegak (seret & cubit-zum lancar), carian alamat API 33+ dengan kekunci Search & semakan hasLatitude/hasLongitude, regex koordinat utamakan pautan Google Maps, pemisahan lokasi sebenar pengguna, dan status peta luar talian merentas tab.
-10. MainDashboardScreen.kt
-    - Toast status & dialog kecemasan SOS global merentas kesemua 4 tab, BackHandler balik ke Tab Peta, sifar I/O cakera pada Tab Peta, segar semula Tab Aktiviti semasa ON_RESUME, slider had laju simpan semasa onValueChangeFinished, pengesahan log keluar dengan cleanupBeforeSignOut(), serta kekalkan 100% alur kemas kini APK Fasa 1B.
+RINGKASAN FASA 6B (SKRIN LOG MASUK, DAFTAR & KUMPULAN KELUARGA):
+9. AuthViewModel.kt
+   - Pengawal klik berganda (isLoading), trim & pengesahan format emel, had panjang kata laluan (tanpa trim), mesej ralat sandaran, dan consumeAuthenticatedUser().
+10. LoginScreen.kt & RegisterScreen.kt
+    - Pelindung systemBarsPadding() + imePadding() serasi enableEdgeToEdge(), buka balutan Activity sebenar untuk Google Sign-In, suis intai kata laluan, rememberSaveable untuk emel/nama manakala kata laluan kekal RAM, alur papan kekunci Next/Done, dan kunci input semasa memuat.
+11. FamilyViewModel.kt
+    - Pengawal isLoading & familyId kosong, batalkan loadFamilyJob lama, penormalan kod jemputan 6 aksara alfanumerik, sokongan pengesahan PIN cipta keluarga, dan consumeJoinedFamily().
+12. JoinCreateScreen.kt & UnlockFamilyScreen.kt
+    - Penapisan tampalan kod/PIN WhatsApp, suis intai PIN, pengesahan PIN pada Cipta Baharu, verticalScroll + imePadding() pada UnlockFamilyScreen, kunci tab/Log Keluar semasa memuat, dan warna CircularProgressIndicator seragam.
 
-KESERASIAN:
-- Serasi 100% dengan Fasa 1-4 (LocationRepository.kt, AppNavigation.kt, firestore.rules, MyFirebaseMessagingService.kt tidak perlu diubah).
+STATUS KESELURUHAN:
+- Fasa 1 (Kemas Kini APK)  : LULUS
+- Fasa 2 (GPS 24/7 & R8)   : LULUS
+- Fasa 3 & 4 (Keselamatan, FCM & SOS): LULUS
+- Fasa 5 (Peta MapLibre, Geofence & UI): LULUS
+- Fasa 6 (Manifest, Utiliti & Auth/Family): SIAP UNTUK PUSH
