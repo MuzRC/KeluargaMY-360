@@ -1,5 +1,9 @@
 package com.muzrc.keluargamy360.data.model
 
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.PropertyName
+
+@IgnoreExtraProperties
 data class SafePlace(
     val placeId: String = "",
     val name: String = "",
@@ -7,5 +11,7 @@ data class SafePlace(
     val longitude: Double = 0.0,
     val radiusMeters: Float = 150f,
     val createdBy: String = "",
-    val isPrivate: Boolean = false
+    @get:PropertyName("isPrivate")
+    @set:PropertyName("isPrivate")
+    var isPrivate: Boolean = false
 )

@@ -9,6 +9,7 @@ import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,8 +32,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.muzrc.keluargamy360.BuildConfig
-import com.muzrc.keluargamy360.data.model.DecryptedMemberLocation
 import com.muzrc.keluargamy360.ui.map.MapScreen
 import com.muzrc.keluargamy360.ui.map.MapViewModel
 import com.muzrc.keluargamy360.ui.places.PlacesScreen
@@ -43,7 +47,9 @@ import com.muzrc.keluargamy360.util.AppUpdateResult
 import com.muzrc.keluargamy360.util.DiagnosticCategory
 import com.muzrc.keluargamy360.util.NotificationSoundHelper
 import com.muzrc.keluargamy360.util.OfflineRouteQueueHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -56,16 +62,18 @@ fun MainDashboardScreen(
     onSignOut: () -> Unit
 ) {
     // 4 Tab: 0 = Peta (Utama), 1 = Zon, 2 = Aktiviti, 3 = Tetapan
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val uiState by mapViewModel.uiState.collectAsState()
     val apkDownloadState by ApkUpdateInstaller.downloadState.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
-    var nicknameTargetMember by remember { mutableStateOf<DecryptedMemberLocation?>(null) }
+    var nicknameTargetMemberUid by remember { mutableStateOf<String?>(null) }
     var nicknameInput by remember { mutableStateOf("") }
     var showEditNameDialog by remember { mutableStateOf(false) }
     var showLeaveFamilyDialog by remember { mutableStateOf(false) }
+    var showSignOutDialog by remember { mutableStateOf(false) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
     var showClearDiagDialog by remember { mutableStateOf(false) }
     var newDisplayName by remember { mutableStateOf("") }
@@ -75,17 +83,48 @@ fun MainDashboardScreen(
     var availableUpdate by remember { mutableStateOf<AppUpdateResult.UpdateAvailable?>(null) }
     var showInstallPermDialog by remember { mutableStateOf(false) }
 
-    // Penapis & Data Aktiviti / Diagnostik
+    // Penapis & pembilang segar semula semasa ON_RESUME (sifar I/O pada Tab 0)
     var familyZoneOnlyFilter by remember { mutableStateOf(false) }
     var diagCategoryFilter by remember { mutableStateOf<DiagnosticCategory?>(null) }
-    var diagnosticLogs by remember { mutableStateOf(AppDiagnosticLogHelper.readLogs(context, null)) }
-    var todayTripSummary by remember { mutableStateOf(AppDiagnosticLogHelper.getTodayTripSummary(context)) }
-    var offlineQueueCount by remember { mutableIntStateOf(OfflineRouteQueueHelper.peekAll(context).size) }
+    var offlineQueueCount by remember { mutableIntStateOf(0) }
+    var resumeTick by remember { mutableIntStateOf(0) }
 
     // Tetapan Bunyi Notifikasi Tersuai (Zon Selamat & SOS)
     var geofenceSoundLabel by remember { mutableStateOf(NotificationSoundHelper.getGeofenceSoundLabel(context)) }
     var sosSoundLabel by remember { mutableStateOf(NotificationSoundHelper.getSosSoundLabel(context)) }
-    var pickingSoundForSos by remember { mutableStateOf(false) }
+    var pickingSoundForSos by rememberSaveable { mutableStateOf(false) }
+
+    // Butang undur di Tab Zon/Aktiviti/Tetapan membawa pengguna balik ke Tab Peta dahulu
+    BackHandler(enabled = selectedTab != 0) {
+        selectedTab = 0
+    }
+
+    // Toast status global merentas kesemua 4 tab
+    LaunchedEffect(uiState.statusMessage) {
+        uiState.statusMessage?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            mapViewModel.clearStatusMessage()
+        }
+    }
+
+    // Kesan ON_RESUME untuk menyegarkan ringkasan perjalanan/diagnostik jika pengguna kembali pada Tab 2/3
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(selectedTab, showDiagnosticsDialog, resumeTick) {
+        if (selectedTab == 3 || showDiagnosticsDialog) {
+            offlineQueueCount = withContext(Dispatchers.IO) {
+                OfflineRouteQueueHelper.peekAll(context).size
+            }
+        }
+    }
 
     val ringtonePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -132,15 +171,20 @@ fun MainDashboardScreen(
         }
     }
 
-    LaunchedEffect(selectedTab, showDiagnosticsDialog, diagCategoryFilter) {
-        if (selectedTab == 2) {
-            todayTripSummary = AppDiagnosticLogHelper.getTodayTripSummary(context)
-        }
-        if (selectedTab == 3 || showDiagnosticsDialog) {
-            AppDiagnosticLogHelper.flushGpsDriftSummary(context)
-            diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
-            offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
-        }
+    // Dialog Amaran Kecemasan SOS global (muncul di mana-mana tab dan hentikan deringan apabila ditutup)
+    uiState.activeSosAlert?.let { alertMsg ->
+        AlertDialog(
+            onDismissRequest = { mapViewModel.dismissSosAlert() },
+            icon = { Icon(Icons.Default.Warning, null, tint = Color.Red) },
+            title = { Text("AMARAN KECEMASAN SOS!", fontWeight = FontWeight.Bold, color = Color.Red) },
+            text = { Text(alertMsg) },
+            confirmButton = {
+                Button(
+                    onClick = { mapViewModel.dismissSosAlert() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.Red)
+                ) { Text("Difahami") }
+            }
+        )
     }
 
     // Dialog Kebenaran Pasang Aplikasi dari Sumber Ini (Android 8+)
@@ -354,8 +398,24 @@ fun MainDashboardScreen(
         )
     }
 
-    // Dialog Log Diagnostik Sistem (dipindahkan ke Tetapan)
+    // Dialog Log Diagnostik Sistem (skop tersendiri supaya Tab 0 bebas bacaan cakera)
     if (showDiagnosticsDialog) {
+        var diagnosticLogs by remember {
+            mutableStateOf(AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter))
+        }
+        var diagReloadTick by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(diagCategoryFilter, diagReloadTick, resumeTick) {
+            val loaded = withContext(Dispatchers.IO) {
+                AppDiagnosticLogHelper.flushGpsDriftSummary(context)
+                val logs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
+                val queue = OfflineRouteQueueHelper.peekAll(context).size
+                logs to queue
+            }
+            diagnosticLogs = loaded.first
+            offlineQueueCount = loaded.second
+        }
+
         AlertDialog(
             onDismissRequest = { showDiagnosticsDialog = false },
             title = {
@@ -381,21 +441,22 @@ fun MainDashboardScreen(
                         horizontalArrangement = Arrangement.End
                     ) {
                         IconButton(onClick = {
-                            AppDiagnosticLogHelper.flushGpsDriftSummary(context)
-                            diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
-                            offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
+                            diagReloadTick++
                             Toast.makeText(context, "Log disegar semula.", Toast.LENGTH_SHORT).show()
                         }) {
                             Icon(Icons.Default.Refresh, contentDescription = "Segar semula")
                         }
                         IconButton(onClick = {
-                            AppDiagnosticLogHelper.exportToDownloads(context)
-                                .onSuccess { fileName ->
-                                    Toast.makeText(context, "Disimpan ke Downloads/$fileName", Toast.LENGTH_LONG).show()
+                            coroutineScope.launch(Dispatchers.IO) {
+                                val res = AppDiagnosticLogHelper.exportToDownloads(context)
+                                withContext(Dispatchers.Main) {
+                                    res.onSuccess { fileName ->
+                                        Toast.makeText(context, "Disimpan ke Downloads/$fileName", Toast.LENGTH_LONG).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, err.message ?: "Gagal eksport.", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
-                                .onFailure { err ->
-                                    Toast.makeText(context, err.message ?: "Gagal eksport.", Toast.LENGTH_SHORT).show()
-                                }
+                            }
                         }) {
                             Icon(Icons.Default.Download, contentDescription = "Eksport .txt", tint = MaterialTheme.colorScheme.primary)
                         }
@@ -413,20 +474,14 @@ fun MainDashboardScreen(
                         item {
                             FilterChip(
                                 selected = diagCategoryFilter == null,
-                                onClick = {
-                                    diagCategoryFilter = null
-                                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, null)
-                                },
+                                onClick = { diagCategoryFilter = null },
                                 label = { Text("Semua", style = MaterialTheme.typography.labelSmall) }
                             )
                         }
                         items(DiagnosticCategory.entries) { cat ->
                             FilterChip(
                                 selected = diagCategoryFilter == cat,
-                                onClick = {
-                                    diagCategoryFilter = cat
-                                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, cat)
-                                },
+                                onClick = { diagCategoryFilter = cat },
                                 label = { Text(cat.label, style = MaterialTheme.typography.labelSmall) }
                             )
                         }
@@ -453,7 +508,6 @@ fun MainDashboardScreen(
                                     DiagnosticCategory.GPS -> Icons.Default.GpsFixed
                                     DiagnosticCategory.TRIP -> Icons.Default.DirectionsCar
                                 }
-                                // Warna terang dengan kontras tinggi untuk mod gelap & cerah
                                 val catColor = when (item.category) {
                                     DiagnosticCategory.SYNC -> Color(0xFFFFB74D)
                                     DiagnosticCategory.SERVIS -> Color(0xFF64B5F6)
@@ -507,33 +561,41 @@ fun MainDashboardScreen(
                 TextButton(onClick = { showDiagnosticsDialog = false }) { Text("Tutup") }
             }
         )
+
+        if (showClearDiagDialog) {
+            AlertDialog(
+                onDismissRequest = { showClearDiagDialog = false },
+                title = { Text("Padam Semua Log Diagnostik?") },
+                text = { Text("Fail log_diagnostik_app.txt dalam telefon anda akan dikosongkan sepenuhnya.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showClearDiagDialog = false
+                            coroutineScope.launch(Dispatchers.IO) {
+                                AppDiagnosticLogHelper.clearLogs(context)
+                                withContext(Dispatchers.Main) {
+                                    diagReloadTick++
+                                    Toast.makeText(context, "Log diagnostik dikosongkan.", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    ) { Text("Padam") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearDiagDialog = false }) { Text("Batal") }
+                }
+            )
+        }
     }
 
-    if (showClearDiagDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearDiagDialog = false },
-            title = { Text("Padam Semua Log Diagnostik?") },
-            text = { Text("Fail log_diagnostik_app.txt dalam telefon anda akan dikosongkan sepenuhnya.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        AppDiagnosticLogHelper.clearLogs(context)
-                        diagnosticLogs = emptyList()
-                        showClearDiagDialog = false
-                        Toast.makeText(context, "Log diagnostik dikosongkan.", Toast.LENGTH_SHORT).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                ) { Text("Padam") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearDiagDialog = false }) { Text("Batal") }
-            }
-        )
+    val nicknameTargetMember = remember(nicknameTargetMemberUid, uiState.members) {
+        nicknameTargetMemberUid?.let { uid -> uiState.members.find { it.uid == uid } }
     }
 
     nicknameTargetMember?.let { target ->
         AlertDialog(
-            onDismissRequest = { nicknameTargetMember = null },
+            onDismissRequest = { nicknameTargetMemberUid = null },
             title = { Text("Ubah Nama Panggilan") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -544,7 +606,7 @@ fun MainDashboardScreen(
                     )
                     OutlinedTextField(
                         value = nicknameInput,
-                        onValueChange = { nicknameInput = it },
+                        onValueChange = { nicknameInput = it.take(40) },
                         label = { Text("Nama Panggilan (cth: Ayah, Ibu, Adik)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -554,18 +616,18 @@ fun MainDashboardScreen(
             confirmButton = {
                 Button(onClick = {
                     mapViewModel.setMemberNickname(target.uid, nicknameInput)
-                    nicknameTargetMember = null
+                    nicknameTargetMemberUid = null
                 }) { Text("Simpan") }
             },
             dismissButton = {
                 Row {
-                    if (uiState.memberNicknames.containsKey(target.uid)) {
+                    if (!uiState.memberNicknames[target.uid].isNullOrBlank()) {
                         TextButton(onClick = {
                             mapViewModel.setMemberNickname(target.uid, "")
-                            nicknameTargetMember = null
+                            nicknameTargetMemberUid = null
                         }) { Text("Set Semula") }
                     }
-                    TextButton(onClick = { nicknameTargetMember = null }) { Text("Batal") }
+                    TextButton(onClick = { nicknameTargetMemberUid = null }) { Text("Batal") }
                 }
             }
         )
@@ -578,19 +640,22 @@ fun MainDashboardScreen(
             text = {
                 OutlinedTextField(
                     value = newDisplayName,
-                    onValueChange = { newDisplayName = it },
+                    onValueChange = { newDisplayName = it.take(50) },
                     label = { Text("Nama Paparan Baharu") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
-                Button(onClick = {
-                    if (newDisplayName.isNotBlank()) {
-                        mapViewModel.updateMyDisplayName(newDisplayName)
-                        showEditNameDialog = false
+                Button(
+                    enabled = newDisplayName.isNotBlank(),
+                    onClick = {
+                        if (newDisplayName.isNotBlank()) {
+                            mapViewModel.updateMyDisplayName(newDisplayName)
+                            showEditNameDialog = false
+                        }
                     }
-                }) { Text("Simpan") }
+                ) { Text("Simpan") }
             },
             dismissButton = {
                 TextButton(onClick = { showEditNameDialog = false }) { Text("Batal") }
@@ -600,11 +665,12 @@ fun MainDashboardScreen(
 
     if (showLeaveFamilyDialog) {
         AlertDialog(
-            onDismissRequest = { showLeaveFamilyDialog = false },
+            onDismissRequest = { if (!uiState.isLeavingFamily) showLeaveFamilyDialog = false },
             title = { Text("Keluar Kumpulan Keluarga?") },
             text = { Text("Lokasi anda tidak lagi dikongsi dengan kumpulan ini sehingga anda menyertai semula menggunakan kod jemputan.") },
             confirmButton = {
                 Button(
+                    enabled = !uiState.isLeavingFamily,
                     onClick = {
                         showLeaveFamilyDialog = false
                         mapViewModel.leaveCurrentFamily(onLeftSuccess = onSignOut)
@@ -613,7 +679,31 @@ fun MainDashboardScreen(
                 ) { Text("Keluar Kumpulan") }
             },
             dismissButton = {
-                TextButton(onClick = { showLeaveFamilyDialog = false }) { Text("Batal") }
+                TextButton(
+                    enabled = !uiState.isLeavingFamily,
+                    onClick = { showLeaveFamilyDialog = false }
+                ) { Text("Batal") }
+            }
+        )
+    }
+
+    if (showSignOutDialog) {
+        AlertDialog(
+            onDismissRequest = { showSignOutDialog = false },
+            title = { Text("Log Keluar Akaun?") },
+            text = { Text("Penjejakan GPS dan pemantauan zon selamat di telefon ini akan dihentikan sehingga anda log masuk semula.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSignOutDialog = false
+                        mapViewModel.cleanupBeforeSignOut()
+                        onSignOut()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Log Keluar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSignOutDialog = false }) { Text("Batal") }
             }
         )
     }
@@ -657,7 +747,16 @@ fun MainDashboardScreen(
                 )
                 1 -> PlacesScreen(viewModel = mapViewModel)
                 2 -> {
-                    // Tab Aktiviti: Butang Padat 'Saya Selamat', Ringkasan Perjalanan Hari Ini, & Log Aktiviti Keluarga
+                    // Tab Aktiviti: skop tersendiri bagi todayTripSummary (disegar pada Dispatchers.IO & ON_RESUME)
+                    var todayTripSummary by remember {
+                        mutableStateOf(AppDiagnosticLogHelper.getTodayTripSummary(context))
+                    }
+                    LaunchedEffect(resumeTick) {
+                        todayTripSummary = withContext(Dispatchers.IO) {
+                            AppDiagnosticLogHelper.getTodayTripSummary(context)
+                        }
+                    }
+
                     val displayedFamilyLogs = remember(uiState.activityLogs, familyZoneOnlyFilter) {
                         if (familyZoneOnlyFilter) {
                             uiState.activityLogs.filter { it.type == "GEOFENCE" }
@@ -668,6 +767,7 @@ fun MainDashboardScreen(
 
                     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                         Button(
+                            enabled = !uiState.isSendingCheckIn,
                             onClick = { mapViewModel.sendSafeCheckIn() },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth().height(48.dp)
@@ -679,7 +779,6 @@ fun MainDashboardScreen(
 
                         Spacer(Modifier.height(12.dp))
 
-                        // Kad Ringkasan Perjalanan Hari Ini (susunan kemas tanpa teks berlaga)
                         Card(
                             shape = RoundedCornerShape(14.dp),
                             colors = CardDefaults.cardColors(
@@ -780,20 +879,25 @@ fun MainDashboardScreen(
                                     val icon = when {
                                         isZoneEnter -> Icons.Default.Login
                                         isZoneExit -> Icons.Default.Logout
-                                        log.type == "SOS" -> Icons.Default.Warning
+                                        log.type == "SOS" || log.type == "CRASH" -> Icons.Default.Warning
                                         log.type == "CHECKIN" -> Icons.Default.CheckCircle
                                         log.type == "BATTERY" -> Icons.Default.BatteryAlert
                                         log.type == "SPEED" -> Icons.Default.Speed
                                         log.type == "GEOFENCE" -> Icons.Default.Place
                                         log.type == "STOP_ALERT" -> Icons.Default.PauseCircleOutline
-                                        log.type == "RING" -> Icons.Default.NotificationsActive
+                                        log.type == "RING" || log.type == "RING_DEVICE" -> Icons.Default.NotificationsActive
                                         else -> Icons.Default.Info
                                     }
                                     val iconTint = when {
                                         isZoneEnter -> Color(0xFF4CAF50)
                                         isZoneExit -> Color(0xFFFF9800)
-                                        log.type == "SOS" -> Color.Red
+                                        log.type == "SOS" || log.type == "CRASH" -> Color.Red
                                         else -> MaterialTheme.colorScheme.primary
+                                    }
+                                    val timeText = if (log.timestamp > 0L) {
+                                        formatter.format(Date(log.timestamp))
+                                    } else {
+                                        "Baru sahaja"
                                     }
                                     Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                         Row(
@@ -805,7 +909,7 @@ fun MainDashboardScreen(
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(log.message, style = MaterialTheme.typography.bodyMedium)
                                                 Text(
-                                                    formatter.format(Date(log.timestamp)),
+                                                    timeText,
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
@@ -818,8 +922,11 @@ fun MainDashboardScreen(
                     }
                 }
                 3 -> {
-                    val code = uiState.familyGroup?.inviteCode ?: "-"
-                    val me = uiState.members.find { it.uid == mapViewModel.currentUserId }
+                    val code = uiState.familyGroup?.inviteCode.orEmpty().ifBlank { "-" }
+                    var sliderSpeedLimit by remember(uiState.speedLimitKmh) {
+                        mutableFloatStateOf(uiState.speedLimitKmh.coerceIn(80f, 140f))
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -837,10 +944,10 @@ fun MainDashboardScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Nama Paparan Akaun Anda", style = MaterialTheme.typography.labelMedium)
-                                    Text(me?.name ?: "Ahli Keluarga", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text(uiState.myAccountName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                 }
                                 TextButton(onClick = {
-                                    newDisplayName = me?.name.orEmpty()
+                                    newDisplayName = uiState.myAccountName
                                     showEditNameDialog = true
                                 }) { Text("Tukar Nama") }
                             }
@@ -874,7 +981,7 @@ fun MainDashboardScreen(
                                                     style = MaterialTheme.typography.bodyMedium,
                                                     fontWeight = FontWeight.SemiBold
                                                 )
-                                                if (uiState.memberNicknames.containsKey(member.uid)) {
+                                                if (!uiState.memberNicknames[member.uid].isNullOrBlank()) {
                                                     Text(
                                                         text = "Nama panggilan peribadi aktif",
                                                         style = MaterialTheme.typography.labelSmall,
@@ -883,8 +990,8 @@ fun MainDashboardScreen(
                                                 }
                                             }
                                             TextButton(onClick = {
-                                                nicknameTargetMember = member
-                                                nicknameInput = uiState.memberNicknames[member.uid] ?: member.name
+                                                nicknameTargetMemberUid = member.uid
+                                                nicknameInput = uiState.memberNicknames[member.uid]?.takeIf { it.isNotBlank() } ?: member.name
                                             }) {
                                                 Text("Ubah Gelaran")
                                             }
@@ -904,11 +1011,17 @@ fun MainDashboardScreen(
                                     Text("Kod Jemputan (${uiState.familyGroup?.familyName ?: ""})", style = MaterialTheme.typography.labelMedium)
                                     Text(code, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                                 }
-                                IconButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Kod KeluargaMY360", code))
-                                    Toast.makeText(context, "Kod jemputan disalin!", Toast.LENGTH_SHORT).show()
-                                }) { Icon(Icons.Default.ContentCopy, "Salin Kod") }
+                                IconButton(
+                                    enabled = code != "-",
+                                    onClick = {
+                                        runCatching {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Kod KeluargaMY360", code))
+                                        }.onSuccess {
+                                            Toast.makeText(context, "Kod jemputan disalin!", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                ) { Icon(Icons.Default.ContentCopy, "Salin Kod") }
                             }
                         }
 
@@ -958,14 +1071,17 @@ fun MainDashboardScreen(
                                 }
 
                                 Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-                                    Text("Amaran Had Laju (${uiState.speedLimitKmh.roundToInt()} km/j)", modifier = Modifier.weight(1f))
+                                    Text("Amaran Had Laju (${sliderSpeedLimit.roundToInt()} km/j)", modifier = Modifier.weight(1f))
                                     Switch(checked = uiState.speedAlertEnabled, onCheckedChange = { mapViewModel.toggleSpeedAlert(it) })
                                 }
 
                                 if (uiState.speedAlertEnabled) {
                                     Slider(
-                                        value = uiState.speedLimitKmh,
-                                        onValueChange = { mapViewModel.setSpeedLimit(it) },
+                                        value = sliderSpeedLimit,
+                                        onValueChange = { sliderSpeedLimit = it },
+                                        onValueChangeFinished = {
+                                            mapViewModel.setSpeedLimit(sliderSpeedLimit.roundToInt().toFloat())
+                                        },
                                         valueRange = 80f..140f,
                                         steps = 5
                                     )
@@ -999,7 +1115,9 @@ fun MainDashboardScreen(
                                                     putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
                                                     putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, NotificationSoundHelper.getGeofenceSoundUri(context))
                                                 }
-                                                ringtonePickerLauncher.launch(intent)
+                                                runCatching { ringtonePickerLauncher.launch(intent) }.onFailure {
+                                                    Toast.makeText(context, "Pemilih nada dering tidak tersedia di telefon ini.", Toast.LENGTH_SHORT).show()
+                                                }
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) {
@@ -1008,7 +1126,9 @@ fun MainDashboardScreen(
                                         OutlinedButton(
                                             onClick = {
                                                 pickingSoundForSos = false
-                                                audioFilePickerLauncher.launch(arrayOf("audio/*"))
+                                                runCatching { audioFilePickerLauncher.launch(arrayOf("audio/*")) }.onFailure {
+                                                    Toast.makeText(context, "Pemilih fail audio tidak tersedia di telefon ini.", Toast.LENGTH_SHORT).show()
+                                                }
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) {
@@ -1036,7 +1156,9 @@ fun MainDashboardScreen(
                                                     putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
                                                     putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, NotificationSoundHelper.getSosSoundUri(context))
                                                 }
-                                                ringtonePickerLauncher.launch(intent)
+                                                runCatching { ringtonePickerLauncher.launch(intent) }.onFailure {
+                                                    Toast.makeText(context, "Pemilih nada dering tidak tersedia di telefon ini.", Toast.LENGTH_SHORT).show()
+                                                }
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) {
@@ -1045,7 +1167,9 @@ fun MainDashboardScreen(
                                         OutlinedButton(
                                             onClick = {
                                                 pickingSoundForSos = true
-                                                audioFilePickerLauncher.launch(arrayOf("audio/*"))
+                                                runCatching { audioFilePickerLauncher.launch(arrayOf("audio/*")) }.onFailure {
+                                                    Toast.makeText(context, "Pemilih fail audio tidak tersedia di telefon ini.", Toast.LENGTH_SHORT).show()
+                                                }
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) {
@@ -1071,12 +1195,7 @@ fun MainDashboardScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                FilledTonalButton(onClick = {
-                                    AppDiagnosticLogHelper.flushGpsDriftSummary(context)
-                                    diagnosticLogs = AppDiagnosticLogHelper.readLogs(context, diagCategoryFilter)
-                                    offlineQueueCount = OfflineRouteQueueHelper.peekAll(context).size
-                                    showDiagnosticsDialog = true
-                                }) {
+                                FilledTonalButton(onClick = { showDiagnosticsDialog = true }) {
                                     Icon(Icons.Default.HealthAndSafety, null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Lihat Log")
@@ -1242,17 +1361,21 @@ fun MainDashboardScreen(
                         }
 
                         OutlinedButton(
+                            enabled = !uiState.isLeavingFamily,
                             onClick = { showLeaveFamilyDialog = true },
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(Icons.Default.GroupRemove, null, tint = MaterialTheme.colorScheme.error)
                             Spacer(Modifier.width(8.dp))
-                            Text("Keluar Kumpulan Keluarga", color = MaterialTheme.colorScheme.error)
+                            Text(
+                                if (uiState.isLeavingFamily) "Sedang Keluar Kumpulan..." else "Keluar Kumpulan Keluarga",
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
 
                         OutlinedButton(
-                            onClick = onSignOut,
+                            onClick = { showSignOutDialog = true },
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             shape = RoundedCornerShape(12.dp)
                         ) {

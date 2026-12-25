@@ -1,6 +1,10 @@
 package com.muzrc.keluargamy360.ui.places
 
+import android.annotation.SuppressLint
+import android.location.Address
 import android.location.Geocoder
+import android.os.Build
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,6 +15,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -30,41 +36,68 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.firebase.auth.FirebaseAuth
-import com.muzrc.keluargamy360.data.model.SafePlace
 import com.muzrc.keluargamy360.ui.map.MapViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import kotlinx.coroutines.withTimeoutOrNull
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
-import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
-import org.maplibre.android.offline.OfflineManager
-import org.maplibre.android.offline.OfflineRegion
-import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
+
+private fun isValidPlaceCoord(lat: Double, lng: Double): Boolean {
+    return lat.isFinite() &&
+        lng.isFinite() &&
+        lat in -90.0..90.0 &&
+        lng in -180.0..180.0 &&
+        !(lat == 0.0 && lng == 0.0)
+}
 
 private fun parseCoordinatesText(raw: String): Pair<Double, Double>? {
     val cleaned = raw.trim()
     if (cleaned.isBlank()) return null
-    val regex = Regex("""(-?\d+(?:\.\d+)?)\s*[,;\s]+\s*(-?\d+(?:\.\d+)?)""")
-    val match = regex.find(cleaned) ?: return null
-    val lat = match.groupValues[1].toDoubleOrNull() ?: return null
-    val lng = match.groupValues[2].toDoubleOrNull() ?: return null
-    if (lat !in -90.0..90.0 || lng !in -180.0..180.0) return null
-    return lat to lng
+
+    // 1. Utamakan pautan Google Maps (@lat,lng atau q=lat,lng)
+    val mapsRegex = Regex("""(?:@|[?&]q=)(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)""")
+    for (m in mapsRegex.findAll(cleaned)) {
+        val lat = m.groupValues[1].toDoubleOrNull() ?: continue
+        val lng = m.groupValues[2].toDoubleOrNull() ?: continue
+        if (isValidPlaceCoord(lat, lng)) return lat to lng
+    }
+
+    // 2. Pasangan berpemisah koma atau koma bernoktah (cth: "89800 5.3473, 115.7455")
+    val commaRegex = Regex("""(-?\d+(?:\.\d+)?)\s*[,;]\s*(-?\d+(?:\.\d+)?)""")
+    for (m in commaRegex.findAll(cleaned)) {
+        val lat = m.groupValues[1].toDoubleOrNull() ?: continue
+        val lng = m.groupValues[2].toDoubleOrNull() ?: continue
+        if (isValidPlaceCoord(lat, lng)) return lat to lng
+    }
+
+    // 3. Sandaran pasangan berpemisah ruang
+    val spaceRegex = Regex("""(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)""")
+    for (m in spaceRegex.findAll(cleaned)) {
+        val lat = m.groupValues[1].toDoubleOrNull() ?: continue
+        val lng = m.groupValues[2].toDoubleOrNull() ?: continue
+        if (isValidPlaceCoord(lat, lng)) return lat to lng
+    }
+
+    return null
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -76,15 +109,13 @@ fun PlacesScreen(viewModel: MapViewModel) {
     val coroutineScope = rememberCoroutineScope()
 
     var showAddDialog by remember { mutableStateOf(false) }
-    var editTargetPlace by remember { mutableStateOf<SafePlace?>(null) }
+    var editTargetPlaceId by remember { mutableStateOf<String?>(null) }
     var editPlaceName by remember { mutableStateOf("") }
     var editPlaceRadius by remember { mutableFloatStateOf(150f) }
-    var deleteTargetPlace by remember { mutableStateOf<SafePlace?>(null) }
+    var deleteTargetPlaceId by remember { mutableStateOf<String?>(null) }
 
     var placeName by remember { mutableStateOf("") }
     var radiusMeters by remember { mutableFloatStateOf(150f) }
-    var offlineStatus by remember { mutableStateOf("Sedia untuk muat turun peta sekitar lokasi anda") }
-    var isDownloadingOffline by remember { mutableStateOf(false) }
 
     // 0 = Lokasi Semasa, 1 = Pilih di Peta, 2 = Koordinat GPS, 3 = Cari Alamat
     var locationSourceMode by remember { mutableIntStateOf(0) }
@@ -94,30 +125,129 @@ fun PlacesScreen(viewModel: MapViewModel) {
     var coordInputText by remember { mutableStateOf("") }
     var searchAddressQuery by remember { mutableStateOf("") }
     var isSearchingAddress by remember { mutableStateOf(false) }
+    var hasSearchResult by remember { mutableStateOf(false) }
+    var addressSearchJob by remember { mutableStateOf<Job?>(null) }
     var pickerMapLibre by remember { mutableStateOf<MapLibreMap?>(null) }
 
-    val currentUserId = FirebaseAuth.getInstance().currentUser?.uid
-    val myLocation = uiState.members.find { it.uid == currentUserId } ?: uiState.selectedMember
+    val currentUserId = viewModel.currentUserId
+    val actualMyLocation = remember(uiState.members, currentUserId) {
+        uiState.members.find { it.uid == currentUserId }
+    }
+    val fallbackCenterLocation = actualMyLocation ?: uiState.selectedMember
+
+    val editTargetPlace = remember(editTargetPlaceId, uiState.safePlaces) {
+        editTargetPlaceId?.let { id -> uiState.safePlaces.find { it.placeId == id } }
+    }
+    val deleteTargetPlace = remember(deleteTargetPlaceId, uiState.safePlaces) {
+        deleteTargetPlaceId?.let { id -> uiState.safePlaces.find { it.placeId == id } }
+    }
+
+    fun cancelAddressSearch() {
+        addressSearchJob?.cancel()
+        addressSearchJob = null
+        isSearchingAddress = false
+    }
+
+    fun performAddressSearch() {
+        val query = searchAddressQuery.trim()
+        if (query.isBlank() || isSearchingAddress) return
+        cancelAddressSearch()
+        isSearchingAddress = true
+        hasSearchResult = false
+
+        addressSearchJob = coroutineScope.launch {
+            try {
+                if (!Geocoder.isPresent()) {
+                    Toast.makeText(
+                        context,
+                        "Perkhidmatan carian alamat tidak tersedia di peranti ini. Guna tab Peta atau Koordinat.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+
+                val found: Address? = withTimeoutOrNull(6_000L) {
+                    try {
+                        val geocoder = Geocoder(context, Locale("ms", "MY"))
+                        val results: List<Address>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            suspendCancellableCoroutine { cont ->
+                                try {
+                                    geocoder.getFromLocationName(query, 1, object : Geocoder.GeocodeListener {
+                                        override fun onGeocode(addresses: MutableList<Address>) {
+                                            if (cont.isActive) cont.resume(addresses)
+                                        }
+
+                                        override fun onError(errorMessage: String?) {
+                                            if (cont.isActive) cont.resume(null)
+                                        }
+                                    })
+                                } catch (_: Exception) {
+                                    if (cont.isActive) cont.resume(null)
+                                }
+                            }
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                @Suppress("DEPRECATION")
+                                geocoder.getFromLocationName(query, 1)
+                            }
+                        }
+                        results?.firstOrNull()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+
+                if (found != null &&
+                    found.hasLatitude() &&
+                    found.hasLongitude() &&
+                    isValidPlaceCoord(found.latitude, found.longitude)
+                ) {
+                    selectedLat = found.latitude
+                    selectedLng = found.longitude
+                    hasSearchResult = true
+                    val addrLine = found.getAddressLine(0)
+                        ?: String.format(Locale.US, "%.5f, %.5f", found.latitude, found.longitude)
+                    selectedLocationSummary = addrLine
+                    if (placeName.isBlank()) {
+                        placeName = query.take(60)
+                    }
+                } else {
+                    hasSearchResult = false
+                    Toast.makeText(
+                        context,
+                        "Lokasi tidak dijumpai. Cuba nama bandar atau guna tab Peta/Koordinat.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } finally {
+                isSearchingAddress = false
+            }
+        }
+    }
 
     fun openAddDialogWithDefaults() {
-        locationSourceMode = 0
+        cancelAddressSearch()
+        locationSourceMode = if (actualMyLocation != null) 0 else 1
         placeName = ""
         radiusMeters = 150f
-        val baseLat = myLocation?.latitude ?: 5.3473
-        val baseLng = myLocation?.longitude ?: 115.7455
+        val baseLat = fallbackCenterLocation?.latitude?.takeIf { isValidPlaceCoord(it, fallbackCenterLocation.longitude) } ?: 5.3473
+        val baseLng = fallbackCenterLocation?.longitude?.takeIf { isValidPlaceCoord(fallbackCenterLocation.latitude, it) } ?: 115.7455
         selectedLat = baseLat
         selectedLng = baseLng
-        selectedLocationSummary = myLocation?.addressText
+        selectedLocationSummary = actualMyLocation?.addressText
             ?: String.format(Locale.US, "%.5f, %.5f", baseLat, baseLng)
         coordInputText = String.format(Locale.US, "%.5f, %.5f", baseLat, baseLng)
         searchAddressQuery = ""
+        hasSearchResult = false
         showAddDialog = true
     }
 
     // Dialog Pengesahan Padam Zon
     deleteTargetPlace?.let { target ->
         AlertDialog(
-            onDismissRequest = { deleteTargetPlace = null },
+            onDismissRequest = { deleteTargetPlaceId = null },
             title = { Text("Padam Zon Selamat?", fontWeight = FontWeight.Bold) },
             text = {
                 Text("Zon '${target.name}' (${target.radiusMeters.roundToInt()}m) akan dipadam daripada kumpulan keluarga.")
@@ -126,13 +256,13 @@ fun PlacesScreen(viewModel: MapViewModel) {
                 Button(
                     onClick = {
                         viewModel.deleteSafePlace(target)
-                        deleteTargetPlace = null
+                        deleteTargetPlaceId = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 ) { Text("Padam") }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTargetPlace = null }) { Text("Batal") }
+                TextButton(onClick = { deleteTargetPlaceId = null }) { Text("Batal") }
             }
         )
     }
@@ -140,13 +270,13 @@ fun PlacesScreen(viewModel: MapViewModel) {
     // Dialog Sunting Nama & Jejari Zon
     editTargetPlace?.let { target ->
         AlertDialog(
-            onDismissRequest = { editTargetPlace = null },
+            onDismissRequest = { editTargetPlaceId = null },
             title = { Text("Sunting Zon Selamat", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = editPlaceName,
-                        onValueChange = { editPlaceName = it },
+                        onValueChange = { editPlaceName = it.take(60) },
                         label = { Text("Nama Zon") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -170,19 +300,22 @@ fun PlacesScreen(viewModel: MapViewModel) {
                     enabled = editPlaceName.isNotBlank(),
                     onClick = {
                         viewModel.updateSafePlace(target, editPlaceName, editPlaceRadius)
-                        editTargetPlace = null
+                        editTargetPlaceId = null
                     }
                 ) { Text("Simpan") }
             },
             dismissButton = {
-                TextButton(onClick = { editTargetPlace = null }) { Text("Batal") }
+                TextButton(onClick = { editTargetPlaceId = null }) { Text("Batal") }
             }
         )
     }
 
     if (showAddDialog) {
         AlertDialog(
-            onDismissRequest = { showAddDialog = false },
+            onDismissRequest = {
+                cancelAddressSearch()
+                showAddDialog = false
+            },
             title = { Text("Tambah Zon Selamat", fontWeight = FontWeight.Bold) },
             text = {
                 Column(
@@ -195,8 +328,9 @@ fun PlacesScreen(viewModel: MapViewModel) {
                         SegmentedButton(
                             selected = locationSourceMode == 0,
                             onClick = {
+                                cancelAddressSearch()
                                 locationSourceMode = 0
-                                myLocation?.let {
+                                actualMyLocation?.let {
                                     selectedLat = it.latitude
                                     selectedLng = it.longitude
                                     selectedLocationSummary = it.addressText
@@ -209,7 +343,10 @@ fun PlacesScreen(viewModel: MapViewModel) {
                         }
                         SegmentedButton(
                             selected = locationSourceMode == 1,
-                            onClick = { locationSourceMode = 1 },
+                            onClick = {
+                                cancelAddressSearch()
+                                locationSourceMode = 1
+                            },
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 4),
                             icon = {}
                         ) {
@@ -218,6 +355,7 @@ fun PlacesScreen(viewModel: MapViewModel) {
                         SegmentedButton(
                             selected = locationSourceMode == 2,
                             onClick = {
+                                cancelAddressSearch()
                                 locationSourceMode = 2
                                 coordInputText = String.format(Locale.US, "%.5f, %.5f", selectedLat, selectedLng)
                             },
@@ -228,7 +366,9 @@ fun PlacesScreen(viewModel: MapViewModel) {
                         }
                         SegmentedButton(
                             selected = locationSourceMode == 3,
-                            onClick = { locationSourceMode = 3 },
+                            onClick = {
+                                locationSourceMode = 3
+                            },
                             shape = SegmentedButtonDefaults.itemShape(index = 3, count = 4),
                             icon = {}
                         ) {
@@ -247,7 +387,7 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = myLocation?.addressText ?: "Menunggu isyarat GPS semasa...",
+                                    text = actualMyLocation?.addressText ?: "Menunggu isyarat GPS lokasi anda...",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -267,23 +407,39 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
                             ) {
                                 val miniMapDisposed = remember { AtomicBoolean(false) }
+
+                                @SuppressLint("ClickableViewAccessibility")
                                 val miniMapView = remember {
                                     MapView(context).apply {
+                                        onCreate(null)
+                                        // Halang tatalan menegak dialog daripada merampas sentuhan seret/cubit-zum peta mini
+                                        setOnTouchListener { v, event ->
+                                            when (event.actionMasked) {
+                                                MotionEvent.ACTION_DOWN,
+                                                MotionEvent.ACTION_POINTER_DOWN,
+                                                MotionEvent.ACTION_MOVE -> {
+                                                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                                                }
+                                                MotionEvent.ACTION_UP,
+                                                MotionEvent.ACTION_CANCEL -> {
+                                                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                                                }
+                                            }
+                                            false
+                                        }
                                         getMapAsync { m ->
                                             if (miniMapDisposed.get()) return@getMapAsync
-                                            m.setStyle(
-                                                Style.Builder().fromUri("https://tiles.openfreemap.org/styles/liberty")
-                                            ) {
-                                                if (miniMapDisposed.get()) return@setStyle
-                                                pickerMapLibre = m
-                                                m.moveCamera(
-                                                    CameraUpdateFactory.newLatLngZoom(
-                                                        LatLng(selectedLat, selectedLng),
-                                                        15.5
-                                                    )
+                                            pickerMapLibre = m
+                                            m.moveCamera(
+                                                CameraUpdateFactory.newLatLngZoom(
+                                                    LatLng(selectedLat, selectedLng),
+                                                    15.5
                                                 )
-                                                m.addOnCameraIdleListener {
-                                                    val center = m.cameraPosition.target ?: return@addOnCameraIdleListener
+                                            )
+                                            m.addOnCameraIdleListener {
+                                                if (miniMapDisposed.get()) return@addOnCameraIdleListener
+                                                val center = m.cameraPosition.target ?: return@addOnCameraIdleListener
+                                                if (isValidPlaceCoord(center.latitude, center.longitude)) {
                                                     selectedLat = center.latitude
                                                     selectedLng = center.longitude
                                                     selectedLocationSummary = String.format(
@@ -293,6 +449,11 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                                         center.longitude
                                                     )
                                                 }
+                                            }
+                                            m.setStyle(
+                                                Style.Builder().fromUri("https://tiles.openfreemap.org/styles/liberty")
+                                            ) {
+                                                if (miniMapDisposed.get()) return@setStyle
                                             }
                                         }
                                     }
@@ -377,16 +538,25 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                         .align(Alignment.Center)
                                 )
 
-                                myLocation?.let { me ->
+                                actualMyLocation?.let { me ->
                                     SmallFloatingActionButton(
                                         onClick = {
-                                            pickerMapLibre?.animateCamera(
-                                                CameraUpdateFactory.newLatLngZoom(
-                                                    LatLng(me.latitude, me.longitude),
-                                                    16.0
-                                                ),
-                                                500
-                                            )
+                                            if (isValidPlaceCoord(me.latitude, me.longitude)) {
+                                                selectedLat = me.latitude
+                                                selectedLng = me.longitude
+                                                selectedLocationSummary = String.format(
+                                                    Locale.US,
+                                                    "%.5f, %.5f",
+                                                    me.latitude,
+                                                    me.longitude
+                                                )
+                                                pickerMapLibre?.moveCamera(
+                                                    CameraUpdateFactory.newLatLngZoom(
+                                                        LatLng(me.latitude, me.longitude),
+                                                        16.0
+                                                    )
+                                                )
+                                            }
                                         },
                                         modifier = Modifier
                                             .align(Alignment.BottomEnd)
@@ -440,45 +610,20 @@ fun PlacesScreen(viewModel: MapViewModel) {
                             ) {
                                 OutlinedTextField(
                                     value = searchAddressQuery,
-                                    onValueChange = { searchAddressQuery = it },
+                                    onValueChange = {
+                                        searchAddressQuery = it
+                                        hasSearchResult = false
+                                    },
                                     label = { Text("Nama Tempat / Alamat") },
                                     placeholder = { Text("cth: SMK Beaufort") },
                                     singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = { performAddressSearch() }),
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilledTonalIconButton(
                                     enabled = searchAddressQuery.isNotBlank() && !isSearchingAddress,
-                                    onClick = {
-                                        isSearchingAddress = true
-                                        coroutineScope.launch {
-                                            val found = withContext(Dispatchers.IO) {
-                                                try {
-                                                    val geocoder = Geocoder(context, Locale("ms", "MY"))
-                                                    @Suppress("DEPRECATION")
-                                                    geocoder.getFromLocationName(searchAddressQuery.trim(), 1)?.firstOrNull()
-                                                } catch (_: Exception) {
-                                                    null
-                                                }
-                                            }
-                                            isSearchingAddress = false
-                                            if (found != null) {
-                                                selectedLat = found.latitude
-                                                selectedLng = found.longitude
-                                                val addrLine = found.getAddressLine(0)
-                                                    ?: String.format(Locale.US, "%.5f, %.5f", found.latitude, found.longitude)
-                                                selectedLocationSummary = addrLine
-                                                if (placeName.isBlank()) {
-                                                    placeName = searchAddressQuery.trim()
-                                                }
-                                            } else {
-                                                Toast.makeText(
-                                                    context,
-                                                    "Lokasi tidak dijumpai. Cuba nama bandar atau guna tab Peta/Koordinat.",
-                                                    Toast.LENGTH_LONG
-                                                ).show()
-                                            }
-                                        }
-                                    }
+                                    onClick = { performAddressSearch() }
                                 ) {
                                     if (isSearchingAddress) {
                                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -487,11 +632,17 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                     }
                                 }
                             }
-                            if (selectedLocationSummary.isNotBlank()) {
+                            if (hasSearchResult && selectedLocationSummary.isNotBlank()) {
                                 Text(
                                     text = "Hasil: $selectedLocationSummary",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Text(
+                                    text = "Taip nama tempat kemudian tekan ikon carian sebelum menyimpan.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -499,7 +650,7 @@ fun PlacesScreen(viewModel: MapViewModel) {
 
                     OutlinedTextField(
                         value = placeName,
-                        onValueChange = { placeName = it },
+                        onValueChange = { placeName = it.take(60) },
                         label = { Text("Nama Zon (cth: Rumah, Sekolah, Pejabat)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -517,28 +668,39 @@ fun PlacesScreen(viewModel: MapViewModel) {
                 }
             },
             confirmButton = {
-                val isCoordValid = if (locationSourceMode == 2) {
-                    parseCoordinatesText(coordInputText) != null
-                } else {
-                    true
+                val canSave = placeName.isNotBlank() && when (locationSourceMode) {
+                    0 -> actualMyLocation != null && isValidPlaceCoord(actualMyLocation.latitude, actualMyLocation.longitude)
+                    2 -> parseCoordinatesText(coordInputText) != null
+                    3 -> hasSearchResult && isValidPlaceCoord(selectedLat, selectedLng)
+                    else -> isValidPlaceCoord(selectedLat, selectedLng)
                 }
-                val canSave = placeName.isNotBlank() && isCoordValid &&
-                    (locationSourceMode != 0 || myLocation != null)
 
                 Button(
                     onClick = {
                         val finalCoords = when (locationSourceMode) {
-                            0 -> myLocation?.let { it.latitude to it.longitude }
+                            0 -> actualMyLocation?.let { it.latitude to it.longitude }
+                            1 -> {
+                                val liveTarget = pickerMapLibre?.cameraPosition?.target
+                                if (liveTarget != null && isValidPlaceCoord(liveTarget.latitude, liveTarget.longitude)) {
+                                    liveTarget.latitude to liveTarget.longitude
+                                } else {
+                                    selectedLat to selectedLng
+                                }
+                            }
                             2 -> parseCoordinatesText(coordInputText)
                             else -> selectedLat to selectedLng
                         }
-                        if (finalCoords != null && placeName.isNotBlank()) {
+                        if (finalCoords != null &&
+                            isValidPlaceCoord(finalCoords.first, finalCoords.second) &&
+                            placeName.isNotBlank()
+                        ) {
                             viewModel.addSafePlace(
                                 name = placeName,
                                 lat = finalCoords.first,
                                 lng = finalCoords.second,
                                 radiusMeters = radiusMeters
                             )
+                            cancelAddressSearch()
                             placeName = ""
                             showAddDialog = false
                         }
@@ -547,7 +709,10 @@ fun PlacesScreen(viewModel: MapViewModel) {
                 ) { Text("Simpan") }
             },
             dismissButton = {
-                TextButton(onClick = { showAddDialog = false }) { Text("Batal") }
+                TextButton(onClick = {
+                    cancelAddressSearch()
+                    showAddDialog = false
+                }) { Text("Batal") }
             }
         )
     }
@@ -577,56 +742,50 @@ fun PlacesScreen(viewModel: MapViewModel) {
                     .fillMaxWidth()
                     .padding(bottom = 14.dp)
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .padding(14.dp)
                         .fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.CloudDownload, null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Peta Luar Talian (Offline Cache)", fontWeight = FontWeight.Bold)
-                        Text(offlineStatus, style = MaterialTheme.typography.bodySmall)
-                    }
-                    FilledTonalButton(
-                        enabled = myLocation != null && !isDownloadingOffline,
-                        onClick = {
-                            val loc = myLocation ?: return@FilledTonalButton
-                            isDownloadingOffline = true
-                            offlineStatus = "Memuat turun jubin peta 10km..."
-                            val bounds = LatLngBounds.Builder()
-                                .include(LatLng(loc.latitude + 0.08, loc.longitude + 0.08))
-                                .include(LatLng(loc.latitude - 0.08, loc.longitude - 0.08))
-                                .build()
-                            val def = OfflineTilePyramidRegionDefinition(
-                                "https://tiles.openfreemap.org/styles/liberty",
-                                bounds,
-                                10.0,
-                                15.0,
-                                context.resources.displayMetrics.density
-                            )
-                            val meta = JSONObject().put("name", "Kawasan Semasa").toString().toByteArray()
-                            OfflineManager.getInstance(context).createOfflineRegion(
-                                def,
-                                meta,
-                                object : OfflineManager.CreateOfflineRegionCallback {
-                                    override fun onCreate(region: OfflineRegion) {
-                                        region.setDownloadState(OfflineRegion.STATE_ACTIVE)
-                                        isDownloadingOffline = false
-                                        offlineStatus = "Peta luar talian berjaya disimpan di telefon!"
-                                        Toast.makeText(context, "Peta luar talian sedia digunakan!", Toast.LENGTH_SHORT).show()
-                                    }
-
-                                    override fun onError(error: String) {
-                                        isDownloadingOffline = false
-                                        offlineStatus = "Gagal muat turun: $error"
-                                    }
-                                }
-                            )
-                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(if (isDownloadingOffline) "..." else "Simpan")
+                        Icon(Icons.Default.CloudDownload, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Peta Luar Talian (Offline Cache)", fontWeight = FontWeight.Bold)
+                            Text(uiState.offlineMapStatus, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (uiState.isDownloadingOfflineMap) {
+                            TextButton(onClick = { viewModel.cancelOfflineMapDownload() }) {
+                                Text("Batal", color = MaterialTheme.colorScheme.error)
+                            }
+                        } else {
+                            FilledTonalButton(
+                                enabled = fallbackCenterLocation != null &&
+                                    isValidPlaceCoord(fallbackCenterLocation.latitude, fallbackCenterLocation.longitude),
+                                onClick = {
+                                    val loc = fallbackCenterLocation ?: return@FilledTonalButton
+                                    viewModel.downloadOfflineMapAround(loc.latitude, loc.longitude)
+                                }
+                            ) {
+                                Text("Simpan")
+                            }
+                        }
+                    }
+
+                    if (uiState.isDownloadingOfflineMap) {
+                        val progress = uiState.offlineMapProgress
+                        if (progress != null) {
+                            LinearProgressIndicator(
+                                progress = { progress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
                     }
                 }
             }
@@ -651,7 +810,7 @@ fun PlacesScreen(viewModel: MapViewModel) {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    editTargetPlace = place
+                                    editTargetPlaceId = place.placeId
                                     editPlaceName = place.name
                                     editPlaceRadius = place.radiusMeters.coerceIn(100f, 500f)
                                 }
@@ -677,13 +836,13 @@ fun PlacesScreen(viewModel: MapViewModel) {
                                     )
                                 }
                                 IconButton(onClick = {
-                                    editTargetPlace = place
+                                    editTargetPlaceId = place.placeId
                                     editPlaceName = place.name
                                     editPlaceRadius = place.radiusMeters.coerceIn(100f, 500f)
                                 }) {
                                     Icon(Icons.Default.Edit, "Sunting", tint = MaterialTheme.colorScheme.primary)
                                 }
-                                IconButton(onClick = { deleteTargetPlace = place }) {
+                                IconButton(onClick = { deleteTargetPlaceId = place.placeId }) {
                                     Icon(Icons.Default.Delete, "Padam", tint = MaterialTheme.colorScheme.error)
                                 }
                             }

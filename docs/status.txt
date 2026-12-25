@@ -1,27 +1,32 @@
-================================================================
-STATUS & REKOD KERJA — KeluargaMY-360
-Kemaskini Terakhir: 2026-12-25 (Fasa 4 Lengkap — Siap Push Bersama Fasa 3A + 3B)
-================================================================
+KELUARGAMY-360 — STATUS KEMAS KINI FASA 5 (5A + 5B)
+Tarikh: 2026-12-25
+Audit: 54 Pusingan Semakan Mendalam (Selesai)
 
-[SUDAH DILAKSANAKAN]
-- Fasa 1 (1A + Hotfix + 1B): Enjin kemas kini APK tahan skrin mati, penerima statik DOWNLOAD_COMPLETE, pengesahan integriti APK, anti-install freeze, notifikasi BAL Android 10-15, integrasi penuh UI (AppNavigation & MainDashboardScreen), serta pecahan panduan AI ke folder docs/. Binaan Release APK Fasa 1 LULUS.
-- Fasa 2 (2A + 2B + 2C): Kestabilan GPS 24/7, penerima eksplisit ActivityTransitionReceiver patuh Android 14/15, pembaikan anchor tidur panjang & kiraan perjalanan, anti-duplikasi sejarah Firestore (ID tetap), barisan luar talian kalis VPN, log diagnostik atomik, optimasi R8/Gradle & workflow auto-run. Binaan Release APK v2.2.8 LULUS hingga Langkah 9 (ralat Langkah 10 dibaiki dalam Fasa 3A).
-- Fasa 3 (3A + 3B — Audit 17 Pusingan):
-  * Hotfix CI Langkah 10 (.github/workflows/build-apk.yml): Pulihkan fail berjejak (git checkout -- .) & buang fail wrapper sementara sebelum git pull --rebase --autostash + tulis version.json + cubaan semula -X theirs, serta tambah firestore.rules ke paths-ignore.
-  * Peraturan Firestore (firestore.rules): Ketatkan users/{userId} & families/{familyId}, sokong allow update pada history/{docId} + penampan 6 hari bagi pembersihan 7 hari, tambah isOwnerTransferringAndLeaving() & invarian ownerId dalam memberIds, had ahli maks 30.
-  * Model, Kripto & Storan (User.kt, FamilyGroup.kt, CryptoHelper.kt, SecureStorage.kt): @IgnoreExtraProperties + @get/@set:PropertyName("isCharging"), kekalkan PBKDF2_ITERATIONS = 65536, kosongkan kunci/PIN dalam memori, serta pemulihan Keystore dua tahap selamat Direct Boot tanpa deadlock.
-  * Repositori (AuthRepository.kt, FamilyRepository.kt): Had masa rangkaian, sandaran Source.CACHE, Source.SERVER anti-tindih familyId, lindungi akaun Auth yatim, tambah clearFcmToken(), PBKDF2 di Dispatchers.Default, transaksi atomik db.runTransaction bagi leaveFamily()/removeMemberFromFamily() dengan serahan ownerId.
-- Fasa 4 (Kecemasan SOS, FCM, Deringan Peranti & Navigasi Log Keluar — Audit 22 Pusingan):
-  * DeviceRingerHelper.kt: Kunci synchronized penuh & pembilang sesi kalis perlumbaan pemasa 15s (Dispatchers.Default), penapisan dedup 3s (direset pada stopRinging()), simpan & pulih volum asal penggera hanya jika benar-benar diubah (asingkan try/catch DND), sandaran bunyi 3 lapis (Alarm -> Ringtone -> Notification), isLooping API 28+ sebelum play(), AudioFocusRequest AUDIOFOCUS_GAIN_TRANSIENT, VibrationAttributes.USAGE_ALARM API 33+, PARTIAL_WAKE_LOCK non-reference-counted 17s, dan hentian bersih getaran + audio + volum dalam stopRinging().
-  * StopRingingReceiver.kt: Penerima dalaman (exported=false) bagi butang "Hentikan Deringan" dan sapuan notifikasi (setDeleteIntent) untuk mematikan bunyi/getaran serta memadam kad notifikasi berkaitan tanpa notification trampoline.
-  * MyFirebaseMessagingService.kt: Baiki pepijat kritikal POST_NOTIFICATIONS Android 10-12 (kawal API 33+), bunyikan deringan SEBELUM semakan kebenaran notifikasi bagi RING_DEVICE/SOS/CRASH, normalisasi cap masa Unix saat/milisaat & ambang basi berasingan (5m dering / 30m SOS), tapis pengguna log keluar/penghantar sendiri/keluarga berbeza (selamat Direct Boot), BigTextStyle + VISIBILITY_PUBLIC + setSilent(true) elak gema, ID notifikasi terasing (19401 & julat 20000-69999), serta syncCurrentToken() + SetOptions.merge() kalis log keluar & tanpa GMS.
-  * CrashAlertBus.kt: Kekalkan 100% tandatangan awam asal, tambah tempoh bertenang 15s (SystemClock.elapsedRealtime) dan auto-tamat keadaan basi 90s berasaskan ID sesi.
-  * AppNavigation.kt: Semakan kemas kini selari tanpa menyekat skrin mula, penyelarasan token FCM automatik, ketatkan padanan familyId tempatan semasa log masuk (bersihkan kunci sesi tidak sepadan), pengekodan Uri.encode bagi laluan unlock_family, serta satukan aliran performSignOut() (henti deringan + GPS + clearFcmToken 1.5s + clearSession + signOut).
-  * AndroidManifest.xml: Daftar StopRingingReceiver (exported=false), tambah launchMode="singleTop" pada MainActivity, dan tambah default_notification_channel_id = keluargamy360_sos bagi mesej FCM latar belakang.
+RINGKASAN FASA 5A (TERAS PETA, GEOFENCE & VIEWMODEL):
+1. SafePlace.kt
+   - Tambah @IgnoreExtraProperties & @get/@set:PropertyName("isPrivate") untuk keserasian penuh R8 & Firestore.
+2. GeofenceManagerHelper.kt (Fail Baharu)
+   - Enjin pusat pendaftaran & pembersihan geofence dengan Mutex, semakan tandatangan elak reset berulang, penapisan koordinat/jejari ketat (had 95 zon), dan pemangkasan kunci zon lama.
+3. GeofenceReceiver.kt
+   - Semakan sesi aktif & status GPS sebelum memproses siaran, keutamaan padanan placeId, kunci synchronized + .commit() kalis jam NTP berundur, hantaran selari bawah had ANR 7.5s, ID notifikasi terasing (15000..18999), BigTextStyle & VISIBILITY_PUBLIC.
+4. BootReceiver.kt
+   - Daftar semula semua zon selamat daripada SecureStorage selepas boot atau kemas kini APK secara berasingan daripada ralat FGS OEM, serta bersihkan geofence jika sesi tiada atau GPS dijeda.
+5. MapMarkerHelper.kt
+   - Lukis zon selamat mengikut poligon geografi meter sebenar (48 bucu tertutup) + titik pusat + lencana bitmap zon (minZoom 12f, serasi mod Satelit tanpa glyphs).
+   - Hitbox sentuhan pin ahli simetri ±18dp berskala ketumpatan skrin, status pin segerak (Aktif / Bergerak / Luar Talian / Menunggu), penapisan koordinat NaN/(0.0,0.0), dan pembersihan tekstur lama.
+6. MapViewModel.kt
+   - Pendengar masa nyata families/{familyId} tanpa spam bacaan profil ahli, nyahsulit lokasi bebas sekatan 2.5s, Geocoder API 33+ tak menyekat (tampal alamat tanpa tindih koordinat baharu & mesra VPN).
+   - Muat turun peta luar talian pada Dispatchers.Main dengan kemajuan sebenar & butang batal, sandaran GPS FusedLocation untuk SOS, deringan/hentian SOS dalam aplikasi, rollback nama akaun jika pelayan gagal, serta pembersihan penuh sebelum keluar keluarga/log keluar.
 
-[SEDANG DILAKSANAKAN]
-- Fasa 3A, Fasa 3B, dan Fasa 4 semuanya sudah siap dijana.
-- Menunggu pengguna mengekstrak Fasa 3A -> Fasa 3B -> Fasa 4, push sekali jalan ke GitHub untuk ujian binaan Release APK penuh (termasuk Langkah 10), serta menerbitkan firestore.rules baharu di Firebase Console.
+RINGKASAN FASA 5B (UI PETA, ZON & PAPAN PEMUKA):
+7. MemberCard.kt
+   - Pemasa berpusat nowMs (tiada 1970/57 tahun), 3 status jelas (Aktif / Luar Talian / Menunggu), avatar huruf awal sandaran di belakang AsyncImage, penapisan koordinat sebelum kira jarak, dan buang garisan hairline 0.dp.
+8. MapScreen.kt
+   - Kitaran hayat MapView lengkap (onCreate sekali sebelum getMapAsync, batal animator semasa ON_PAUSE, simpan & pulih kamera merentas tab), buang SecureStorage dari benang UI, elak Zeno crawl animasi pin, kamera bingkai laluan 7 hari dengan bar kemajuan, dialog pengesahan keluarkan ahli, dan semakan kebenaran sekali per sesi.
+9. PlacesScreen.kt
+   - Peta mini dialog kalis rampasan tatalan menegak (seret & cubit-zum lancar), carian alamat API 33+ dengan kekunci Search & semakan hasLatitude/hasLongitude, regex koordinat utamakan pautan Google Maps, pemisahan lokasi sebenar pengguna, dan status peta luar talian merentas tab.
+10. MainDashboardScreen.kt
+    - Toast status & dialog kecemasan SOS global merentas kesemua 4 tab, BackHandler balik ke Tab Peta, sifar I/O cakera pada Tab Peta, segar semula Tab Aktiviti semasa ON_RESUME, slider had laju simpan semasa onValueChangeFinished, pengesahan log keluar dengan cleanupBeforeSignOut(), serta kekalkan 100% alur kemas kini APK Fasa 1B.
 
-[DALAM PERANCANGAN]
-- Fasa 5: Audit & pembaikan Prestasi Peta, Pendaftaran Semula Geofence & Pengalaman UI (MapScreen.kt, MapViewModel.kt, MapMarkerHelper.kt, MemberCard.kt, PlacesScreen.kt).
+KESERASIAN:
+- Serasi 100% dengan Fasa 1-4 (LocationRepository.kt, AppNavigation.kt, firestore.rules, MyFirebaseMessagingService.kt tidak perlu diubah).

@@ -28,20 +28,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.firebase.auth.FirebaseAuth
-import com.muzrc.keluargamy360.data.local.SecureStorage
 import com.muzrc.keluargamy360.data.model.DecryptedMemberLocation
 import com.muzrc.keluargamy360.service.LocationTrackingService
 import com.muzrc.keluargamy360.util.PermissionHelper
 import com.muzrc.keluargamy360.util.RoadDistanceHelper
+import kotlinx.coroutines.delay
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
@@ -55,6 +56,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -93,12 +95,12 @@ private fun buildMapStyle(mode: Int): Style.Builder {
 }
 
 private fun applyStyleTheme(style: Style, mode: Int) {
-    if (mode != 1) return
+    if (mode != 1 || !style.isFullyLoaded) return
     for (layer in style.layers) {
         val id = layer.id.lowercase(Locale.US)
         when (layer) {
             is BackgroundLayer -> {
-                layer.setProperties(PropertyFactory.backgroundColor("#1E293B"))
+                runCatching { layer.setProperties(PropertyFactory.backgroundColor("#1E293B")) }
             }
             is FillLayer -> {
                 val fillHex = when {
@@ -107,7 +109,7 @@ private fun applyStyleTheme(style: Style, mode: Int) {
                     "building" in id -> "#334155"
                     else -> "#243247"
                 }
-                layer.setProperties(PropertyFactory.fillColor(fillHex))
+                runCatching { layer.setProperties(PropertyFactory.fillColor(fillHex)) }
             }
             is LineLayer -> {
                 val lineHex = when {
@@ -117,17 +119,27 @@ private fun applyStyleTheme(style: Style, mode: Int) {
                     "boundary" in id || "admin" in id -> "#64748B"
                     else -> "#94A3B8"
                 }
-                layer.setProperties(PropertyFactory.lineColor(lineHex))
+                runCatching { layer.setProperties(PropertyFactory.lineColor(lineHex)) }
             }
             is SymbolLayer -> {
-                layer.setProperties(
-                    PropertyFactory.textColor("#F8FAFC"),
-                    PropertyFactory.textHaloColor("#0F172A"),
-                    PropertyFactory.textHaloWidth(1.5f)
-                )
+                runCatching {
+                    layer.setProperties(
+                        PropertyFactory.textColor("#F8FAFC"),
+                        PropertyFactory.textHaloColor("#0F172A"),
+                        PropertyFactory.textHaloWidth(1.5f)
+                    )
+                }
             }
         }
     }
+}
+
+private fun isValidMapCoord(lat: Double, lng: Double): Boolean {
+    return lat.isFinite() &&
+        lng.isFinite() &&
+        lat in -90.0..90.0 &&
+        lng in -180.0..180.0 &&
+        !(lat == 0.0 && lng == 0.0)
 }
 
 private data class MemberAnimPlan(
@@ -149,7 +161,7 @@ private fun projectDeadReckoning(
     speedKmh: Float,
     projectionSeconds: Float = 1.4f
 ): Pair<Double, Double> {
-    if (speedKmh < 8f) return toLat to toLng
+    if (speedKmh < 8f || !speedKmh.isFinite()) return toLat to toLng
 
     val dLatRad = Math.toRadians(toLat - fromLat)
     val dLngRad = Math.toRadians(toLng - fromLng)
@@ -164,10 +176,13 @@ private fun projectDeadReckoning(
     if (lookaheadMeters < 1.5f) return toLat to toLng
 
     val earthRadius = 6378137.0
+    val cosToLat = cos(Math.toRadians(toLat)).coerceAtLeast(0.01)
     val deltaLat = (lookaheadMeters * cos(bearingRad)) / earthRadius
-    val deltaLng = (lookaheadMeters * sin(bearingRad)) / (earthRadius * cos(Math.toRadians(toLat)))
+    val deltaLng = (lookaheadMeters * sin(bearingRad)) / (earthRadius * cosToLat)
 
-    return (toLat + Math.toDegrees(deltaLat)) to (toLng + Math.toDegrees(deltaLng))
+    val nextLat = toLat + Math.toDegrees(deltaLat)
+    val nextLng = toLng + Math.toDegrees(deltaLng)
+    return if (isValidMapCoord(nextLat, nextLng)) nextLat to nextLng else toLat to toLng
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -180,31 +195,42 @@ fun MapScreen(
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val secureStorage = remember { SecureStorage(context) }
+    val screenDensity = remember(context) { context.resources.displayMetrics.density.coerceIn(1f, 4f) }
 
-    val currentUserId = remember { FirebaseAuth.getInstance().currentUser?.uid }
+    val currentUserId = viewModel.currentUserId
     val myLocation = remember(uiState.members, currentUserId) {
         uiState.members.find { it.uid == currentUserId }
     }
 
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     val isMapDisposed = remember { AtomicBoolean(false) }
-    var mapStyleMode by remember { mutableIntStateOf(0) }
+    val styleRequestGen = remember { AtomicInteger(0) }
+    var isMapResumed by remember { mutableStateOf(false) }
     var isFullscreenMap by remember { mutableStateOf(false) }
     var showSosDialog by remember { mutableStateOf(false) }
-    var mapActionMember by remember { mutableStateOf<DecryptedMemberLocation?>(null) }
-    var nicknameTargetMember by remember { mutableStateOf<DecryptedMemberLocation?>(null) }
+
+    // Simpan UID sahaja supaya dialog sentiasa memaparkan data ahli terkini & auto-tutup jika ahli dibuang
+    var mapActionMemberUid by remember { mutableStateOf<String?>(null) }
+    var nicknameTargetMemberUid by remember { mutableStateOf<String?>(null) }
+    var removeTargetMemberUid by remember { mutableStateOf<String?>(null) }
     var nicknameInput by remember { mutableStateOf("") }
+
     var longPressZoneCoords by remember { mutableStateOf<LatLng?>(null) }
     var longPressZoneName by remember { mutableStateOf("") }
     var longPressZoneRadius by remember { mutableFloatStateOf(150f) }
-    var hideBatteryBanner by remember {
-        mutableStateOf(secureStorage.isAutoStartConfigured())
-    }
+
     var hasBatteryExemption by remember {
         mutableStateOf(PermissionHelper.isIgnoringBatteryOptimizations(context))
     }
+    var hadBackgroundLocation by remember {
+        mutableStateOf(PermissionHelper.hasBackgroundLocation(context))
+    }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
+    // Susunan LIFO: BackHandler sejarah didaftar dulu, skrin penuh kedua supaya skrin penuh ditutup dahulu
+    BackHandler(enabled = uiState.historyOwnerName != null) {
+        viewModel.clear24HourRoute()
+    }
     BackHandler(enabled = isFullscreenMap) {
         isFullscreenMap = false
     }
@@ -212,41 +238,77 @@ fun MapScreen(
     val renderedCoords = remember { mutableMapOf<String, Pair<Double, Double>>() }
     val lastTargetCoords = remember { mutableMapOf<String, Pair<Double, Double>>() }
     val lastCoordArrivalMs = remember { mutableMapOf<String, Long>() }
+    val animTargetDeadlineMs = remember { mutableMapOf<String, Long>() }
     var activePinAnimator by remember { mutableStateOf<ValueAnimator?>(null) }
-    var isCameraFollowing by remember { mutableStateOf(true) }
+    var cameraAnimateUntilElapsedMs by remember { mutableLongStateOf(0L) }
 
     val latestMembers by rememberUpdatedState(uiState.members)
     val latestSafePlaces by rememberUpdatedState(uiState.safePlaces)
     val latestHistoryRoute by rememberUpdatedState(uiState.activeHistoryRoute)
     val latestSelectedUid by rememberUpdatedState(uiState.selectedMember?.uid)
-    val latestIsFollowing by rememberUpdatedState(isCameraFollowing)
+    val latestIsFollowing by rememberUpdatedState(uiState.isCameraFollowing)
+    val latestNowMs by rememberUpdatedState(nowMs)
+
+    // Pemasa berpusat 30 saat untuk menyegarkan status masa kad, pin luar talian & nadi tontonan aktif
+    LaunchedEffect(isMapResumed) {
+        if (!isMapResumed) return@LaunchedEffect
+        nowMs = System.currentTimeMillis()
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+            viewModel.notifyActiveViewing(true)
+        }
+    }
 
     val activityPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted && uiState.isTrackingEnabled) {
-            LocationTrackingService.start(context)
+            runCatching { LocationTrackingService.start(context) }
         }
     }
 
     val bgPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { if (uiState.isTrackingEnabled) LocationTrackingService.start(context) }
+    ) { granted ->
+        hadBackgroundLocation = PermissionHelper.hasBackgroundLocation(context)
+        if (granted) {
+            viewModel.refreshSystemGeofences(forceRefresh = true)
+        }
+        if (uiState.isTrackingEnabled) {
+            runCatching { LocationTrackingService.start(context) }
+        }
+    }
 
     val fgPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { perms ->
-        if (perms[Manifest.permission.ACCESS_FINE_LOCATION] == true) {
-            if (uiState.isTrackingEnabled) LocationTrackingService.start(context)
+        val fineGranted = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        val coarseGranted = perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (fineGranted) {
+            if (uiState.isTrackingEnabled) {
+                runCatching { LocationTrackingService.start(context) }
+            }
+            viewModel.refreshSystemGeofences(forceRefresh = true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                 !PermissionHelper.hasBackgroundLocation(context)
             ) {
                 bgPermLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
             }
+        } else if (coarseGranted) {
+            Toast.makeText(
+                context,
+                "Sila pilih 'Lokasi Tepat' supaya penjejakan GPS dan zon selamat berfungsi dengan tepat.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
+    // Dijalankan sekali per sesi supaya tukar tab tidak memicu semula dialog kebenaran
     LaunchedEffect(Unit) {
+        if (viewModel.hasInitializedLocationSession) return@LaunchedEffect
+        viewModel.hasInitializedLocationSession = true
+
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
@@ -258,7 +320,10 @@ fun MapScreen(
             perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
         }
         if (PermissionHelper.hasFineLocation(context)) {
-            if (uiState.isTrackingEnabled) LocationTrackingService.start(context)
+            if (uiState.isTrackingEnabled) {
+                runCatching { LocationTrackingService.start(context) }
+            }
+            viewModel.refreshSystemGeofences(forceRefresh = false)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                 ContextCompat.checkSelfPermission(
                     context,
@@ -272,181 +337,222 @@ fun MapScreen(
         }
     }
 
-    LaunchedEffect(uiState.statusMessage) {
-        uiState.statusMessage?.let {
-            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
-            viewModel.clearStatusMessage()
+    fun buildMembersAtRenderedCoords(members: List<DecryptedMemberLocation>): List<DecryptedMemberLocation> {
+        return members.map { m ->
+            val pos = renderedCoords[m.uid]
+            if (pos != null) m.copy(latitude = pos.first, longitude = pos.second) else m
         }
     }
 
     val coordSignature = remember(uiState.members) {
-        uiState.members.map { "${it.uid}:${it.name}:${it.latitude}:${it.longitude}" }
+        uiState.members.map { "${it.uid}:${it.latitude}:${it.longitude}" }
     }
 
-    DisposableEffect(coordSignature, mapLibreMap) {
+    // Animasi koordinat pin ahli (terpisah daripada perubahan nama/bateri/status luar talian)
+    DisposableEffect(coordSignature, mapLibreMap, isMapResumed) {
         val map = mapLibreMap
         val targetMembers = latestMembers
 
-        if (map != null && !isMapDisposed.get() && targetMembers.isNotEmpty()) {
+        if (map != null && !isMapDisposed.get()) {
             activePinAnimator?.cancel()
+            activePinAnimator = null
 
-            val nowElapsed = SystemClock.elapsedRealtime()
-            val distBuffer = FloatArray(1)
+            val activeUids = targetMembers.map { it.uid }.toSet()
+            renderedCoords.keys.retainAll(activeUids)
+            lastTargetCoords.keys.retainAll(activeUids)
+            lastCoordArrivalMs.keys.retainAll(activeUids)
+            animTargetDeadlineMs.keys.retainAll(activeUids)
 
-            val animPlans = targetMembers.associate { m ->
-                val prevRendered = renderedCoords[m.uid]
-                val prevTarget = lastTargetCoords[m.uid]
-                val targetPair = m.latitude to m.longitude
-
-                val isNewCoordinate = prevTarget == null || prevTarget != targetPair
-                val prevArrival = lastCoordArrivalMs[m.uid] ?: nowElapsed
-                val arrivalDeltaMs = if (isNewCoordinate) {
-                    lastTargetCoords[m.uid] = targetPair
-                    lastCoordArrivalMs[m.uid] = nowElapsed
-                    (nowElapsed - prevArrival).coerceIn(2200L, 10000L)
-                } else {
-                    3500L
-                }
-
-                if (prevRendered == null) {
-                    m.uid to MemberAnimPlan(
-                        m.latitude, m.longitude, m.latitude, m.longitude, 0L,
-                        m.latitude, m.longitude, 0L
-                    )
-                } else {
-                    Location.distanceBetween(
-                        prevRendered.first,
-                        prevRendered.second,
-                        m.latitude,
-                        m.longitude,
-                        distBuffer
-                    )
-                    val distanceMeters = distBuffer[0]
-
-                    when {
-                        distanceMeters > 5000f || distanceMeters < 1.2f -> {
-                            m.uid to MemberAnimPlan(
-                                m.latitude, m.longitude, m.latitude, m.longitude, 0L,
-                                m.latitude, m.longitude, 0L
-                            )
-                        }
-                        m.speedKmh >= 8f && distanceMeters <= 400f -> {
-                            val speedMps = (m.speedKmh / 3.6f).coerceAtLeast(1f)
-                            val physicsDurationMs = ((distanceMeters / speedMps) * 1000f).toLong()
-                            val travelMs = maxOf(physicsDurationMs, arrivalDeltaMs).coerceIn(2200L, 8500L)
-                            val (drLat, drLng) = projectDeadReckoning(
-                                fromLat = prevRendered.first,
-                                fromLng = prevRendered.second,
-                                toLat = m.latitude,
-                                toLng = m.longitude,
-                                speedKmh = m.speedKmh,
-                                projectionSeconds = 1.4f
-                            )
-                            val drExtraMs = if (drLat != m.latitude || drLng != m.longitude) 1400L else 0L
-                            m.uid to MemberAnimPlan(
-                                startLat = prevRendered.first,
-                                startLng = prevRendered.second,
-                                targetLat = m.latitude,
-                                targetLng = m.longitude,
-                                travelDurationMs = travelMs,
-                                deadReckonLat = drLat,
-                                deadReckonLng = drLng,
-                                totalDurationMs = travelMs + drExtraMs
-                            )
-                        }
-                        else -> {
-                            val travelMs = arrivalDeltaMs.coerceIn(2200L, 7500L)
-                            m.uid to MemberAnimPlan(
-                                startLat = prevRendered.first,
-                                startLng = prevRendered.second,
-                                targetLat = m.latitude,
-                                targetLng = m.longitude,
-                                travelDurationMs = travelMs,
-                                deadReckonLat = m.latitude,
-                                deadReckonLng = m.longitude,
-                                totalDurationMs = travelMs
-                            )
-                        }
-                    }
-                }
-            }
-
-            val maxDuration = animPlans.values.maxOfOrNull { it.totalDurationMs } ?: 0L
-
-            if (maxDuration <= 0L) {
+            if (targetMembers.isEmpty()) {
+                MapMarkerHelper.updateMembers(map, emptyList(), latestNowMs)
+            } else if (!isMapResumed) {
                 targetMembers.forEach { m ->
-                    renderedCoords[m.uid] = m.latitude to m.longitude
-                }
-                MapMarkerHelper.updateMembers(map, targetMembers)
-                if (latestIsFollowing) {
-                    targetMembers.find { it.uid == latestSelectedUid }?.let { sel ->
-                        map.moveCamera(CameraUpdateFactory.newLatLng(LatLng(sel.latitude, sel.longitude)))
-                    }
+                    val pair = m.latitude to m.longitude
+                    renderedCoords[m.uid] = pair
+                    lastTargetCoords[m.uid] = pair
+                    animTargetDeadlineMs.remove(m.uid)
                 }
             } else {
-                var lastGeoJsonPushMs = 0L
-                var lastCameraPushMs = 0L
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val distBuffer = FloatArray(1)
 
-                val animator = ValueAnimator.ofFloat(0f, maxDuration.toFloat()).apply {
-                    duration = maxDuration
-                    interpolator = LinearInterpolator()
-                    addUpdateListener { anim ->
-                        if (isMapDisposed.get()) {
-                            anim.cancel()
-                            return@addUpdateListener
-                        }
-                        val tickNow = SystemClock.elapsedRealtime()
-                        val isFinalFrame = anim.animatedFraction >= 0.995f
-                        if (!isFinalFrame && (tickNow - lastGeoJsonPushMs) < 33L) return@addUpdateListener
-                        lastGeoJsonPushMs = tickNow
+                val animPlans = targetMembers.associate { m ->
+                    val prevRendered = renderedCoords[m.uid]
+                    val prevTarget = lastTargetCoords[m.uid]
+                    val targetPair = m.latitude to m.longitude
 
-                        val elapsed = (anim.animatedValue as Float).toLong()
-                        val currentList = latestMembers
-                        var followedLatLng: LatLng? = null
+                    val isNewCoordinate = prevTarget == null || prevTarget != targetPair
+                    val prevArrival = lastCoordArrivalMs[m.uid] ?: nowElapsed
+                    val arrivalDeltaMs = if (isNewCoordinate) {
+                        lastTargetCoords[m.uid] = targetPair
+                        lastCoordArrivalMs[m.uid] = nowElapsed
+                        (nowElapsed - prevArrival).coerceIn(2200L, 10000L)
+                    } else {
+                        ((animTargetDeadlineMs[m.uid] ?: nowElapsed) - nowElapsed).coerceAtLeast(0L)
+                    }
 
-                        val interpolatedList = ArrayList<DecryptedMemberLocation>(currentList.size)
-                        for (m in currentList) {
-                            val plan = animPlans[m.uid]
-                            if (plan == null || plan.totalDurationMs <= 0L) {
-                                renderedCoords[m.uid] = m.latitude to m.longitude
-                                if (m.uid == latestSelectedUid) {
-                                    followedLatLng = LatLng(m.latitude, m.longitude)
-                                }
-                                interpolatedList.add(m)
-                            } else if (elapsed <= plan.travelDurationMs || plan.totalDurationMs <= plan.travelDurationMs) {
-                                val fraction = (elapsed.toFloat() / plan.travelDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                                val curLat = plan.startLat + (plan.targetLat - plan.startLat) * fraction
-                                val curLng = plan.startLng + (plan.targetLng - plan.startLng) * fraction
-                                renderedCoords[m.uid] = curLat to curLng
-                                if (m.uid == latestSelectedUid) {
-                                    followedLatLng = LatLng(curLat, curLng)
-                                }
-                                interpolatedList.add(m.copy(latitude = curLat, longitude = curLng))
-                            } else {
-                                val drSpan = (plan.totalDurationMs - plan.travelDurationMs).coerceAtLeast(1L)
-                                val drFraction = ((elapsed - plan.travelDurationMs).toFloat() / drSpan.toFloat()).coerceIn(0f, 1f)
-                                val curLat = plan.targetLat + (plan.deadReckonLat - plan.targetLat) * drFraction
-                                val curLng = plan.targetLng + (plan.deadReckonLng - plan.targetLng) * drFraction
-                                renderedCoords[m.uid] = curLat to curLng
-                                if (m.uid == latestSelectedUid) {
-                                    followedLatLng = LatLng(curLat, curLng)
-                                }
-                                interpolatedList.add(m.copy(latitude = curLat, longitude = curLng))
+                    if (prevRendered == null) {
+                        animTargetDeadlineMs.remove(m.uid)
+                        m.uid to MemberAnimPlan(
+                            m.latitude, m.longitude, m.latitude, m.longitude, 0L,
+                            m.latitude, m.longitude, 0L
+                        )
+                    } else {
+                        Location.distanceBetween(
+                            prevRendered.first,
+                            prevRendered.second,
+                            m.latitude,
+                            m.longitude,
+                            distBuffer
+                        )
+                        val distanceMeters = distBuffer[0]
+
+                        when {
+                            distanceMeters > 5000f || distanceMeters < 1.2f -> {
+                                animTargetDeadlineMs.remove(m.uid)
+                                m.uid to MemberAnimPlan(
+                                    m.latitude, m.longitude, m.latitude, m.longitude, 0L,
+                                    m.latitude, m.longitude, 0L
+                                )
                             }
-                        }
-
-                        MapMarkerHelper.updateMembers(map, interpolatedList)
-
-                        if (latestIsFollowing && (isFinalFrame || (tickNow - lastCameraPushMs) >= 45L)) {
-                            lastCameraPushMs = tickNow
-                            followedLatLng?.let { pos ->
-                                map.moveCamera(CameraUpdateFactory.newLatLng(pos))
+                            !isNewCoordinate -> {
+                                // Sambung baki tempoh asal tanpa tetapkan semula 3.5s (elak Zeno crawl)
+                                val remainingMs = arrivalDeltaMs.coerceIn(0L, 8500L)
+                                m.uid to MemberAnimPlan(
+                                    startLat = prevRendered.first,
+                                    startLng = prevRendered.second,
+                                    targetLat = m.latitude,
+                                    targetLng = m.longitude,
+                                    travelDurationMs = remainingMs,
+                                    deadReckonLat = m.latitude,
+                                    deadReckonLng = m.longitude,
+                                    totalDurationMs = remainingMs
+                                )
+                            }
+                            m.speedKmh >= 8f && distanceMeters <= 400f -> {
+                                val speedMps = (m.speedKmh / 3.6f).coerceAtLeast(1f)
+                                val physicsDurationMs = ((distanceMeters / speedMps) * 1000f).toLong()
+                                val travelMs = maxOf(physicsDurationMs, arrivalDeltaMs).coerceIn(2200L, 8500L)
+                                val (drLat, drLng) = projectDeadReckoning(
+                                    fromLat = prevRendered.first,
+                                    fromLng = prevRendered.second,
+                                    toLat = m.latitude,
+                                    toLng = m.longitude,
+                                    speedKmh = m.speedKmh,
+                                    projectionSeconds = 1.4f
+                                )
+                                val drExtraMs = if (drLat != m.latitude || drLng != m.longitude) 1400L else 0L
+                                val totalMs = travelMs + drExtraMs
+                                animTargetDeadlineMs[m.uid] = nowElapsed + totalMs
+                                m.uid to MemberAnimPlan(
+                                    startLat = prevRendered.first,
+                                    startLng = prevRendered.second,
+                                    targetLat = m.latitude,
+                                    targetLng = m.longitude,
+                                    travelDurationMs = travelMs,
+                                    deadReckonLat = drLat,
+                                    deadReckonLng = drLng,
+                                    totalDurationMs = totalMs
+                                )
+                            }
+                            else -> {
+                                val travelMs = arrivalDeltaMs.coerceIn(2200L, 7500L)
+                                animTargetDeadlineMs[m.uid] = nowElapsed + travelMs
+                                m.uid to MemberAnimPlan(
+                                    startLat = prevRendered.first,
+                                    startLng = prevRendered.second,
+                                    targetLat = m.latitude,
+                                    targetLng = m.longitude,
+                                    travelDurationMs = travelMs,
+                                    deadReckonLat = m.latitude,
+                                    deadReckonLng = m.longitude,
+                                    totalDurationMs = travelMs
+                                )
                             }
                         }
                     }
-                    start()
                 }
-                activePinAnimator = animator
+
+                val maxDuration = animPlans.values.maxOfOrNull { it.totalDurationMs } ?: 0L
+
+                if (maxDuration <= 0L) {
+                    targetMembers.forEach { m ->
+                        renderedCoords[m.uid] = m.latitude to m.longitude
+                    }
+                    MapMarkerHelper.updateMembers(map, targetMembers, latestNowMs)
+                    if (latestIsFollowing && SystemClock.elapsedRealtime() >= cameraAnimateUntilElapsedMs) {
+                        targetMembers.find { it.uid == latestSelectedUid }?.let { sel ->
+                            map.moveCamera(CameraUpdateFactory.newLatLng(LatLng(sel.latitude, sel.longitude)))
+                        }
+                    }
+                } else {
+                    var lastGeoJsonPushMs = 0L
+                    var lastCameraPushMs = 0L
+
+                    val animator = ValueAnimator.ofFloat(0f, maxDuration.toFloat()).apply {
+                        duration = maxDuration
+                        interpolator = LinearInterpolator()
+                        addUpdateListener { anim ->
+                            if (isMapDisposed.get()) {
+                                anim.cancel()
+                                return@addUpdateListener
+                            }
+                            val tickNow = SystemClock.elapsedRealtime()
+                            val isFinalFrame = anim.animatedFraction >= 0.995f
+                            if (!isFinalFrame && (tickNow - lastGeoJsonPushMs) < 33L) return@addUpdateListener
+                            lastGeoJsonPushMs = tickNow
+
+                            val elapsed = (anim.animatedValue as Float).toLong()
+                            val currentList = latestMembers
+                            var followedLatLng: LatLng? = null
+
+                            val interpolatedList = ArrayList<DecryptedMemberLocation>(currentList.size)
+                            for (m in currentList) {
+                                val plan = animPlans[m.uid]
+                                if (plan == null || plan.totalDurationMs <= 0L) {
+                                    renderedCoords[m.uid] = m.latitude to m.longitude
+                                    if (m.uid == latestSelectedUid) {
+                                        followedLatLng = LatLng(m.latitude, m.longitude)
+                                    }
+                                    interpolatedList.add(m)
+                                } else if (elapsed <= plan.travelDurationMs || plan.totalDurationMs <= plan.travelDurationMs) {
+                                    val fraction = (elapsed.toFloat() / plan.travelDurationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                                    val curLat = plan.startLat + (plan.targetLat - plan.startLat) * fraction
+                                    val curLng = plan.startLng + (plan.targetLng - plan.startLng) * fraction
+                                    renderedCoords[m.uid] = curLat to curLng
+                                    if (m.uid == latestSelectedUid) {
+                                        followedLatLng = LatLng(curLat, curLng)
+                                    }
+                                    interpolatedList.add(m.copy(latitude = curLat, longitude = curLng))
+                                } else {
+                                    val drSpan = (plan.totalDurationMs - plan.travelDurationMs).coerceAtLeast(1L)
+                                    val drFraction = ((elapsed - plan.travelDurationMs).toFloat() / drSpan.toFloat()).coerceIn(0f, 1f)
+                                    val curLat = plan.targetLat + (plan.deadReckonLat - plan.targetLat) * drFraction
+                                    val curLng = plan.targetLng + (plan.deadReckonLng - plan.targetLng) * drFraction
+                                    renderedCoords[m.uid] = curLat to curLng
+                                    if (m.uid == latestSelectedUid) {
+                                        followedLatLng = LatLng(curLat, curLng)
+                                    }
+                                    interpolatedList.add(m.copy(latitude = curLat, longitude = curLng))
+                                }
+                            }
+
+                            MapMarkerHelper.updateMembers(map, interpolatedList, latestNowMs)
+
+                            if (latestIsFollowing &&
+                                tickNow >= cameraAnimateUntilElapsedMs &&
+                                (isFinalFrame || (tickNow - lastCameraPushMs) >= 45L)
+                            ) {
+                                lastCameraPushMs = tickNow
+                                followedLatLng?.let { pos ->
+                                    map.moveCamera(CameraUpdateFactory.newLatLng(pos))
+                                }
+                            }
+                        }
+                        start()
+                    }
+                    activePinAnimator = animator
+                }
             }
         }
 
@@ -456,32 +562,102 @@ fun MapScreen(
         }
     }
 
-    LaunchedEffect(uiState.safePlaces, uiState.activeHistoryRoute, mapLibreMap) {
+    // Kemas kini lencana bateri/nama/status luar talian tanpa mengganggu animator koordinat
+    val metadataSignature = remember(uiState.members, nowMs) {
+        val bucket = nowMs / 30_000L
+        bucket to uiState.members.map {
+            "${it.uid}:${it.name}:${it.batteryLevel}:${it.isCharging}:${it.speedKmh.roundToInt()}:${it.updatedAt}"
+        }
+    }
+    LaunchedEffect(metadataSignature, mapLibreMap, isMapResumed) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (isMapDisposed.get() || !isMapResumed) return@LaunchedEffect
+        if (activePinAnimator?.isRunning == true) return@LaunchedEffect
+        MapMarkerHelper.updateMembers(map, buildMembersAtRenderedCoords(latestMembers), nowMs)
+    }
+
+    LaunchedEffect(uiState.safePlaces, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
         if (isMapDisposed.get()) return@LaunchedEffect
         MapMarkerHelper.updateSafePlaces(map, uiState.safePlaces)
-        MapMarkerHelper.updateHistoryRoute(map, uiState.activeHistoryRoute)
     }
 
+    LaunchedEffect(uiState.activeHistoryRoute, mapLibreMap) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (isMapDisposed.get()) return@LaunchedEffect
+        MapMarkerHelper.updateHistoryRoute(map, uiState.activeHistoryRoute)
+
+        val validRoute = uiState.activeHistoryRoute.filter { isValidMapCoord(it.latitude, it.longitude) }
+        if (validRoute.size >= 2) {
+            viewModel.setCameraFollowing(false)
+            val boundsBuilder = LatLngBounds.Builder()
+            validRoute.forEach { boundsBuilder.include(LatLng(it.latitude, it.longitude)) }
+            val bounds = runCatching { boundsBuilder.build() }.getOrNull() ?: return@LaunchedEffect
+            cameraAnimateUntilElapsedMs = SystemClock.elapsedRealtime() + 800L
+            if (bounds.latitudeSpan < 0.0005 && bounds.longitudeSpan < 0.0005) {
+                map.animateCamera(CameraUpdateFactory.newLatLngZoom(bounds.center, 16.0), 700)
+            } else {
+                map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 100), 700)
+            }
+        }
+    }
+
+    // Hanya zum kamera apabila UID pilihan benar-benar bertukar (elak merampas kamera masa balik dari tab lain)
     LaunchedEffect(uiState.selectedMember?.uid, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
         if (isMapDisposed.get()) return@LaunchedEffect
         val target = uiState.selectedMember ?: return@LaunchedEffect
-        isCameraFollowing = true
+        if (uiState.historyOwnerName != null || uiState.activeHistoryRoute.isNotEmpty()) return@LaunchedEffect
+        if (viewModel.lastFocusedMemberUid == target.uid && viewModel.savedCameraState != null) return@LaunchedEffect
+
+        viewModel.lastFocusedMemberUid = target.uid
+        viewModel.setCameraFollowing(true)
         val currentPos = renderedCoords[target.uid] ?: (target.latitude to target.longitude)
-        map.animateCamera(
-            CameraUpdateFactory.newLatLngZoom(LatLng(currentPos.first, currentPos.second), 16.0),
-            900
-        )
+        if (isValidMapCoord(currentPos.first, currentPos.second)) {
+            cameraAnimateUntilElapsedMs = SystemClock.elapsedRealtime() + 1000L
+            map.animateCamera(
+                CameraUpdateFactory.newLatLngZoom(LatLng(currentPos.first, currentPos.second), 16.0),
+                900
+            )
+        }
+    }
+
+    val mapActionMember = remember(mapActionMemberUid, uiState.members) {
+        mapActionMemberUid?.let { uid -> uiState.members.find { it.uid == uid } }
+    }
+    val nicknameTargetMember = remember(nicknameTargetMemberUid, uiState.members) {
+        nicknameTargetMemberUid?.let { uid -> uiState.members.find { it.uid == uid } }
+    }
+    val removeTargetMember = remember(removeTargetMemberUid, uiState.members) {
+        removeTargetMemberUid?.let { uid -> uiState.members.find { it.uid == uid } }
     }
 
     // Dialog Tindakan Pantas (terbuka apabila tekan butang ⋮ pada kad atau ketik pin ahli di peta)
     mapActionMember?.let { member ->
         val isOwner = uiState.familyGroup?.ownerId == currentUserId
         val isNotMe = member.uid != currentUserId
-        var roadEst by remember(member.uid, myLocation?.latitude, myLocation?.longitude, member.latitude, member.longitude) {
+        val isWaiting = member.updatedAt <= 0L
+        val isOffline = !isWaiting && (nowMs - member.updatedAt) >= MapMarkerHelper.OFFLINE_THRESHOLD_MS
+        val safeBattery = member.batteryLevel.coerceIn(0, 100)
+        val hasValidDistCoords = isNotMe &&
+            myLocation != null &&
+            isValidMapCoord(myLocation.latitude, myLocation.longitude) &&
+            isValidMapCoord(member.latitude, member.longitude)
+
+        val actionGridKey = remember(
+            member.uid,
+            myLocation?.latitude,
+            myLocation?.longitude,
+            member.latitude,
+            member.longitude,
+            hasValidDistCoords
+        ) {
+            if (!hasValidDistCoords || myLocation == null) null
+            else "${(myLocation.latitude * 1000).roundToInt()},${(myLocation.longitude * 1000).roundToInt()}->${(member.latitude * 1000).roundToInt()},${(member.longitude * 1000).roundToInt()}"
+        }
+        var roadEst by remember(actionGridKey) {
             mutableStateOf(
-                if (!isNotMe || myLocation == null) null
+                if (!hasValidDistCoords || myLocation == null) null
                 else RoadDistanceHelper.computeStraightLine(
                     myLocation.latitude,
                     myLocation.longitude,
@@ -490,8 +666,8 @@ fun MapScreen(
                 )
             )
         }
-        LaunchedEffect(member.uid, myLocation?.latitude, myLocation?.longitude, member.latitude, member.longitude) {
-            if (isNotMe && myLocation != null) {
+        LaunchedEffect(actionGridKey) {
+            if (hasValidDistCoords && myLocation != null && actionGridKey != null) {
                 roadEst = RoadDistanceHelper.getRoadEstimate(
                     myLocation.latitude,
                     myLocation.longitude,
@@ -502,14 +678,18 @@ fun MapScreen(
         }
         val distanceText = roadEst?.formatCompact()
         val statusSummary = buildString {
-            append("Bateri ${member.batteryLevel}%")
+            append("Bateri $safeBattery%")
             if (member.isCharging) append(" (Dicas)")
-            if (member.speedKmh >= 5f) append(" • ${member.speedKmh.roundToInt()} km/j")
+            if (isOffline) {
+                append(" • Luar talian")
+            } else if (!isWaiting && member.speedKmh >= 5f) {
+                append(" • ${member.speedKmh.roundToInt()} km/j")
+            }
             if (distanceText != null) append(" • $distanceText")
         }
 
         AlertDialog(
-            onDismissRequest = { mapActionMember = null },
+            onDismissRequest = { mapActionMemberUid = null },
             title = {
                 Column {
                     Text(member.name, fontWeight = FontWeight.Bold)
@@ -524,10 +704,10 @@ fun MapScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(member.addressText, style = MaterialTheme.typography.bodySmall)
 
-                    if (isNotMe) {
+                    if (isNotMe && isValidMapCoord(member.latitude, member.longitude)) {
                         Button(
                             onClick = {
-                                mapActionMember = null
+                                mapActionMemberUid = null
                                 val uri = Uri.parse(
                                     "geo:${member.latitude},${member.longitude}?q=${member.latitude},${member.longitude}(${Uri.encode(member.name)})"
                                 )
@@ -548,7 +728,7 @@ fun MapScreen(
 
                     FilledTonalButton(
                         onClick = {
-                            mapActionMember = null
+                            mapActionMemberUid = null
                             viewModel.load24HourRoute(member, 0)
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -560,9 +740,9 @@ fun MapScreen(
 
                     FilledTonalButton(
                         onClick = {
-                            mapActionMember = null
-                            nicknameTargetMember = member
-                            nicknameInput = uiState.memberNicknames[member.uid] ?: member.name
+                            mapActionMemberUid = null
+                            nicknameTargetMemberUid = member.uid
+                            nicknameInput = uiState.memberNicknames[member.uid]?.takeIf { it.isNotBlank() } ?: member.name
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -574,7 +754,7 @@ fun MapScreen(
                     if (isNotMe) {
                         FilledTonalButton(
                             onClick = {
-                                mapActionMember = null
+                                mapActionMemberUid = null
                                 viewModel.ringMemberDevice(member)
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -588,8 +768,8 @@ fun MapScreen(
                     if (isOwner && isNotMe) {
                         OutlinedButton(
                             onClick = {
-                                mapActionMember = null
-                                viewModel.removeMember(member)
+                                mapActionMemberUid = null
+                                removeTargetMemberUid = member.uid
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -601,14 +781,38 @@ fun MapScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { mapActionMember = null }) { Text("Tutup") }
+                TextButton(onClick = { mapActionMemberUid = null }) { Text("Tutup") }
+            }
+        )
+    }
+
+    // Dialog Pengesahan Keluarkan Ahli (elak tersentuh secara tidak sengaja)
+    removeTargetMember?.let { target ->
+        AlertDialog(
+            onDismissRequest = { removeTargetMemberUid = null },
+            icon = { Icon(Icons.Default.PersonRemove, null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Keluarkan Ahli Keluarga?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Adakah anda pasti mahu mengeluarkan '${target.name}' daripada kumpulan keluarga ini? Lokasi beliau tidak lagi dipaparkan.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.removeMember(target)
+                        removeTargetMemberUid = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Keluarkan") }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeTargetMemberUid = null }) { Text("Batal") }
             }
         )
     }
 
     nicknameTargetMember?.let { target ->
         AlertDialog(
-            onDismissRequest = { nicknameTargetMember = null },
+            onDismissRequest = { nicknameTargetMemberUid = null },
             title = { Text("Ubah Nama Panggilan") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -619,7 +823,7 @@ fun MapScreen(
                     )
                     OutlinedTextField(
                         value = nicknameInput,
-                        onValueChange = { nicknameInput = it },
+                        onValueChange = { nicknameInput = it.take(40) },
                         label = { Text("Nama Panggilan (cth: Ayah, Ibu, Adik)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -629,18 +833,18 @@ fun MapScreen(
             confirmButton = {
                 Button(onClick = {
                     viewModel.setMemberNickname(target.uid, nicknameInput)
-                    nicknameTargetMember = null
+                    nicknameTargetMemberUid = null
                 }) { Text("Simpan") }
             },
             dismissButton = {
                 Row {
-                    if (uiState.memberNicknames.containsKey(target.uid)) {
+                    if (!uiState.memberNicknames[target.uid].isNullOrBlank()) {
                         TextButton(onClick = {
                             viewModel.setMemberNickname(target.uid, "")
-                            nicknameTargetMember = null
+                            nicknameTargetMemberUid = null
                         }) { Text("Set Semula") }
                     }
-                    TextButton(onClick = { nicknameTargetMember = null }) { Text("Batal") }
+                    TextButton(onClick = { nicknameTargetMemberUid = null }) { Text("Batal") }
                 }
             }
         )
@@ -666,7 +870,7 @@ fun MapScreen(
                     )
                     OutlinedTextField(
                         value = longPressZoneName,
-                        onValueChange = { longPressZoneName = it },
+                        onValueChange = { longPressZoneName = it.take(60) },
                         label = { Text("Nama Zon (cth: Sekolah, Rumah Kampung)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -706,21 +910,6 @@ fun MapScreen(
         )
     }
 
-    uiState.activeSosAlert?.let { alertMsg ->
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissSosAlert() },
-            icon = { Icon(Icons.Default.Warning, null, tint = Color.Red) },
-            title = { Text("AMARAN KECEMASAN SOS!", fontWeight = FontWeight.Bold, color = Color.Red) },
-            text = { Text(alertMsg) },
-            confirmButton = {
-                Button(
-                    onClick = { viewModel.dismissSosAlert() },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.Red)
-                ) { Text("Difahami") }
-            }
-        )
-    }
-
     if (showSosDialog) {
         AlertDialog(
             onDismissRequest = { showSosDialog = false },
@@ -729,6 +918,7 @@ fun MapScreen(
             text = { Text("Amaran kecemasan berserta lokasi masa nyata anda akan dihantar kepada semua ahli keluarga.") },
             confirmButton = {
                 Button(
+                    enabled = !uiState.isSendingSos,
                     onClick = { showSosDialog = false; viewModel.triggerSos() },
                     colors = ButtonDefaults.buttonColors(containerColor = Color.Red)
                 ) { Text("HANTAR SOS SEKARANG") }
@@ -748,7 +938,9 @@ fun MapScreen(
                             Text(
                                 text = uiState.familyGroup?.familyName ?: "KeluargaMY360",
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = "${uiState.members.size} ahli aktif • Tersulit E2EE",
@@ -759,6 +951,7 @@ fun MapScreen(
                     },
                     actions = {
                         FilledTonalButton(
+                            enabled = !uiState.isSendingCheckIn,
                             onClick = { viewModel.sendSafeCheckIn() },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             modifier = Modifier.padding(end = 8.dp).height(36.dp)
@@ -773,7 +966,7 @@ fun MapScreen(
         }
     ) { innerPadding ->
         Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            if (!isFullscreenMap && !hideBatteryBanner) {
+            if (!isFullscreenMap && !uiState.isAutoStartConfigured) {
                 Surface(color = MaterialTheme.colorScheme.tertiaryContainer, modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
@@ -788,7 +981,15 @@ fun MapScreen(
                         )
                         if (!hasBatteryExemption) {
                             TextButton(onClick = {
-                                context.startActivity(PermissionHelper.createBatteryOptimizationIntent(context))
+                                runCatching {
+                                    context.startActivity(PermissionHelper.createBatteryOptimizationIntent(context))
+                                }.onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        "Sila matikan sekatan bateri secara manual di Tetapan aplikasi.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
                                 hasBatteryExemption = PermissionHelper.isIgnoringBatteryOptimizations(context)
                             }) { Text("Bateri", fontWeight = FontWeight.Bold) }
                         }
@@ -798,13 +999,11 @@ fun MapScreen(
                                 "Sila hidupkan 'Auto-lancar / Benarkan aktiviti latar belakang' untuk KeluargaMY360.",
                                 Toast.LENGTH_LONG
                             ).show()
-                            PermissionHelper.openOemAutoStartSettings(context)
-                            secureStorage.setAutoStartConfigured(true)
-                            hideBatteryBanner = true
+                            runCatching { PermissionHelper.openOemAutoStartSettings(context) }
+                            viewModel.markAutoStartConfigured()
                         }) { Text("Auto-Lancar", fontWeight = FontWeight.Bold) }
                         IconButton(onClick = {
-                            secureStorage.setAutoStartConfigured(true)
-                            hideBatteryBanner = true
+                            viewModel.markAutoStartConfigured()
                         }) {
                             Icon(Icons.Default.Close, "Tutup", modifier = Modifier.size(18.dp))
                         }
@@ -813,7 +1012,11 @@ fun MapScreen(
             }
 
             uiState.historyOwnerName?.let { ownerName ->
-                val dayChipLabels = remember {
+                val dayKey = remember(nowMs) {
+                    val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+                    "${cal.get(Calendar.YEAR)}-${cal.get(Calendar.DAY_OF_YEAR)}"
+                }
+                val dayChipLabels = remember(dayKey) {
                     val fmt = SimpleDateFormat("dd MMM", Locale("ms", "MY"))
                     (0..6).map { offset ->
                         when (offset) {
@@ -836,12 +1039,22 @@ fun MapScreen(
                             Text(
                                 text = "Sejarah Laluan: $ownerName",
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
                             TextButton(
                                 onClick = { viewModel.clear24HourRoute() },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                             ) { Text("Tutup") }
+                        }
+                        if (uiState.isLoadingHistory) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 4.dp)
+                            )
                         }
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -866,32 +1079,37 @@ fun MapScreen(
             ) {
                 val mapView = remember {
                     MapView(context).apply {
+                        onCreate(null)
                         getMapAsync { map ->
                             if (isMapDisposed.get()) return@getMapAsync
+                            mapLibreMap = map
+
+                            viewModel.savedCameraState?.let { saved ->
+                                if (isValidMapCoord(saved.latitude, saved.longitude)) {
+                                    map.moveCamera(
+                                        CameraUpdateFactory.newLatLngZoom(
+                                            LatLng(saved.latitude, saved.longitude),
+                                            saved.zoom
+                                        )
+                                    )
+                                }
+                            }
+
                             map.addOnCameraMoveStartedListener { reason ->
                                 if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
-                                    isCameraFollowing = false
+                                    viewModel.setCameraFollowing(false)
                                 }
                             }
                             map.addOnMapClickListener { tapPoint ->
-                                val clickedUid = MapMarkerHelper.findClickedMemberUid(map, tapPoint)
+                                val clickedUid = MapMarkerHelper.findClickedMemberUid(map, tapPoint, screenDensity)
                                 if (clickedUid != null) {
                                     val tappedMember = latestMembers.find { it.uid == clickedUid }
                                     if (tappedMember != null) {
-                                        isCameraFollowing = true
+                                        viewModel.setCameraFollowing(true)
                                         if (latestSelectedUid == tappedMember.uid) {
-                                            mapActionMember = tappedMember
+                                            mapActionMemberUid = tappedMember.uid
                                         } else {
                                             viewModel.selectMember(tappedMember)
-                                            val pos = renderedCoords[tappedMember.uid]
-                                                ?: (tappedMember.latitude to tappedMember.longitude)
-                                            map.animateCamera(
-                                                CameraUpdateFactory.newLatLngZoom(
-                                                    LatLng(pos.first, pos.second),
-                                                    16.0
-                                                ),
-                                                700
-                                            )
                                         }
                                         return@addOnMapClickListener true
                                     }
@@ -899,17 +1117,23 @@ fun MapScreen(
                                 false
                             }
                             map.addOnMapLongClickListener { point ->
-                                longPressZoneCoords = point
-                                longPressZoneName = ""
-                                longPressZoneRadius = 150f
-                                true
+                                if (isValidMapCoord(point.latitude, point.longitude)) {
+                                    longPressZoneCoords = point
+                                    longPressZoneName = ""
+                                    longPressZoneRadius = 150f
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                            map.setStyle(buildMapStyle(mapStyleMode)) { style ->
-                                if (isMapDisposed.get()) return@setStyle
-                                applyStyleTheme(style, mapStyleMode)
+
+                            val initialMode = viewModel.uiState.value.mapStyleMode
+                            val gen = styleRequestGen.incrementAndGet()
+                            map.setStyle(buildMapStyle(initialMode)) { style ->
+                                if (isMapDisposed.get() || styleRequestGen.get() != gen) return@setStyle
+                                applyStyleTheme(style, initialMode)
                                 MapMarkerHelper.setupLayers(style)
-                                mapLibreMap = map
-                                MapMarkerHelper.updateMembers(map, latestMembers)
+                                MapMarkerHelper.updateMembers(map, buildMembersAtRenderedCoords(latestMembers), latestNowMs)
                                 MapMarkerHelper.updateSafePlaces(map, latestSafePlaces)
                                 MapMarkerHelper.updateHistoryRoute(map, latestHistoryRoute)
                             }
@@ -921,10 +1145,24 @@ fun MapScreen(
                     var isStarted = false
                     var isResumed = false
 
+                    fun saveCurrentCamera() {
+                        val pos = mapLibreMap?.cameraPosition ?: return
+                        val target = pos.target ?: return
+                        if (isValidMapCoord(target.latitude, target.longitude) && pos.zoom.isFinite()) {
+                            viewModel.savedCameraState = SavedCameraState(
+                                latitude = target.latitude,
+                                longitude = target.longitude,
+                                zoom = pos.zoom
+                            )
+                        }
+                    }
+
                     fun destroyMapSafely() {
                         if (!isMapDisposed.compareAndSet(false, true)) return
+                        saveCurrentCamera()
                         activePinAnimator?.cancel()
                         activePinAnimator = null
+                        isMapResumed = false
                         if (isResumed) {
                             viewModel.notifyActiveViewing(false)
                             mapView.onPause()
@@ -935,6 +1173,7 @@ fun MapScreen(
                             isStarted = false
                         }
                         mapLibreMap = null
+                        MapMarkerHelper.clearCache()
                         mapView.onDestroy()
                     }
 
@@ -956,10 +1195,19 @@ fun MapScreen(
                                     mapView.onResume()
                                     isResumed = true
                                 }
+                                isMapResumed = true
                                 hasBatteryExemption = PermissionHelper.isIgnoringBatteryOptimizations(context)
+                                val nowHasBg = PermissionHelper.hasBackgroundLocation(context)
+                                val bgJustGranted = !hadBackgroundLocation && nowHasBg
+                                hadBackgroundLocation = nowHasBg
+                                viewModel.refreshSystemGeofences(forceRefresh = bgJustGranted)
                                 viewModel.notifyActiveViewing(true)
                             }
                             Lifecycle.Event.ON_PAUSE -> {
+                                saveCurrentCamera()
+                                activePinAnimator?.cancel()
+                                activePinAnimator = null
+                                isMapResumed = false
                                 viewModel.notifyActiveViewing(false)
                                 if (isResumed) {
                                     mapView.onPause()
@@ -986,11 +1234,11 @@ fun MapScreen(
                 AndroidView(factory = { mapView }, modifier = Modifier.fillMaxSize())
 
                 ExtendedFloatingActionButton(
-                    onClick = { showSosDialog = true },
+                    onClick = { if (!uiState.isSendingSos) showSosDialog = true },
                     containerColor = Color(0xFFD32F2F),
                     contentColor = Color.White,
                     icon = { Icon(Icons.Default.Warning, "SOS") },
-                    text = { Text("SOS", fontWeight = FontWeight.Bold) },
+                    text = { Text(if (uiState.isSendingSos) "..." else "SOS", fontWeight = FontWeight.Bold) },
                     modifier = Modifier.align(Alignment.TopStart).padding(14.dp)
                 )
 
@@ -1000,26 +1248,32 @@ fun MapScreen(
                 ) {
                     SmallFloatingActionButton(
                         onClick = {
-                            mapStyleMode = (mapStyleMode + 1) % 3
-                            val modeLabel = when (mapStyleMode) {
+                            val requestedMode = (uiState.mapStyleMode + 1) % 3
+                            viewModel.setMapStyleMode(requestedMode)
+                            val modeLabel = when (requestedMode) {
                                 1 -> "Mod Peta: Gelap"
-                                2 -> "Mod Peta: Satelit"
+                                2 -> if (viewModel.isNetworkAvailable()) {
+                                    "Mod Peta: Satelit"
+                                } else {
+                                    "Mod Satelit memerlukan sambungan internet aktif."
+                                }
                                 else -> "Mod Peta: Cerah"
                             }
                             Toast.makeText(context, modeLabel, Toast.LENGTH_SHORT).show()
 
                             val activeMap = mapLibreMap ?: return@SmallFloatingActionButton
-                            activeMap.setStyle(buildMapStyle(mapStyleMode)) { style ->
-                                if (isMapDisposed.get()) return@setStyle
-                                applyStyleTheme(style, mapStyleMode)
+                            val gen = styleRequestGen.incrementAndGet()
+                            activeMap.setStyle(buildMapStyle(requestedMode)) { style ->
+                                if (isMapDisposed.get() || styleRequestGen.get() != gen) return@setStyle
+                                applyStyleTheme(style, requestedMode)
                                 MapMarkerHelper.setupLayers(style)
-                                MapMarkerHelper.updateMembers(activeMap, latestMembers)
+                                MapMarkerHelper.updateMembers(activeMap, buildMembersAtRenderedCoords(latestMembers), latestNowMs)
                                 MapMarkerHelper.updateSafePlaces(activeMap, latestSafePlaces)
                                 MapMarkerHelper.updateHistoryRoute(activeMap, latestHistoryRoute)
                             }
                         }
                     ) {
-                        val styleIcon = when (mapStyleMode) {
+                        val styleIcon = when (uiState.mapStyleMode) {
                             0 -> Icons.Default.DarkMode
                             1 -> Icons.Default.SatelliteAlt
                             else -> Icons.Default.LightMode
@@ -1039,19 +1293,25 @@ fun MapScreen(
 
                 if (isFullscreenMap) {
                     uiState.selectedMember?.let { sel ->
+                        val hasValidBadgeDist = myLocation != null &&
+                            myLocation.uid != sel.uid &&
+                            isValidMapCoord(myLocation.latitude, myLocation.longitude) &&
+                            isValidMapCoord(sel.latitude, sel.longitude)
+
                         val badgeGridKey = remember(
                             myLocation?.latitude,
                             myLocation?.longitude,
                             sel.latitude,
                             sel.longitude,
-                            sel.uid
+                            sel.uid,
+                            hasValidBadgeDist
                         ) {
-                            if (myLocation == null || myLocation.uid == sel.uid) null
+                            if (!hasValidBadgeDist || myLocation == null) null
                             else "${(myLocation.latitude * 1000).roundToInt()},${(myLocation.longitude * 1000).roundToInt()}->${(sel.latitude * 1000).roundToInt()},${(sel.longitude * 1000).roundToInt()}"
                         }
                         var badgeRoadEst by remember(badgeGridKey) {
                             mutableStateOf(
-                                if (myLocation == null || myLocation.uid == sel.uid) null
+                                if (!hasValidBadgeDist || myLocation == null) null
                                 else RoadDistanceHelper.computeStraightLine(
                                     myLocation.latitude,
                                     myLocation.longitude,
@@ -1061,7 +1321,7 @@ fun MapScreen(
                             )
                         }
                         LaunchedEffect(badgeGridKey) {
-                            if (myLocation != null && myLocation.uid != sel.uid && badgeGridKey != null) {
+                            if (hasValidBadgeDist && myLocation != null && badgeGridKey != null) {
                                 badgeRoadEst = RoadDistanceHelper.getRoadEstimate(
                                     myLocation.latitude,
                                     myLocation.longitude,
@@ -1079,7 +1339,7 @@ fun MapScreen(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
                                 .padding(start = 14.dp, bottom = 14.dp, end = 76.dp)
-                                .clickable { mapActionMember = sel }
+                                .clickable { mapActionMemberUid = sel.uid }
                         ) {
                             Row(
                                 modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
@@ -1094,23 +1354,25 @@ fun MapScreen(
                                 Spacer(Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f, fill = false)) {
                                     val titleLine = buildString {
-                                        append("${sel.name} • ${sel.batteryLevel}%")
+                                        append("${sel.name} • ${sel.batteryLevel.coerceIn(0, 100)}%")
                                         if (distText != null) append(" • $distText")
                                     }
                                     Text(
                                         text = titleLine,
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Bold,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = sel.addressText,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                if (myLocation?.uid != sel.uid) {
+                                if (myLocation?.uid != sel.uid && isValidMapCoord(sel.latitude, sel.longitude)) {
                                     IconButton(
                                         onClick = {
                                             val uri = Uri.parse(
@@ -1139,19 +1401,22 @@ fun MapScreen(
 
                 SmallFloatingActionButton(
                     onClick = {
-                        isCameraFollowing = true
+                        viewModel.setCameraFollowing(true)
                         uiState.selectedMember?.let { sel ->
                             val pos = renderedCoords[sel.uid] ?: (sel.latitude to sel.longitude)
-                            mapLibreMap?.animateCamera(
-                                CameraUpdateFactory.newLatLngZoom(LatLng(pos.first, pos.second), 16.0),
-                                700
-                            )
+                            if (isValidMapCoord(pos.first, pos.second)) {
+                                cameraAnimateUntilElapsedMs = SystemClock.elapsedRealtime() + 800L
+                                mapLibreMap?.animateCamera(
+                                    CameraUpdateFactory.newLatLngZoom(LatLng(pos.first, pos.second), 16.0),
+                                    700
+                                )
+                            }
                         }
                     },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp)
                 ) {
                     Icon(
-                        imageVector = if (isCameraFollowing) Icons.Default.GpsFixed else Icons.Default.MyLocation,
+                        imageVector = if (uiState.isCameraFollowing) Icons.Default.GpsFixed else Icons.Default.MyLocation,
                         contentDescription = "Fokus"
                     )
                 }
@@ -1199,16 +1464,17 @@ fun MapScreen(
                                         member = member,
                                         isSelected = isSelected,
                                         myLocation = myLocation,
+                                        nowMs = nowMs,
                                         onClick = {
-                                            isCameraFollowing = true
+                                            viewModel.setCameraFollowing(true)
                                             if (isSelected) {
-                                                mapActionMember = member
+                                                mapActionMemberUid = member.uid
                                             } else {
                                                 viewModel.selectMember(member)
                                             }
                                         },
                                         onMoreClick = {
-                                            mapActionMember = member
+                                            mapActionMemberUid = member.uid
                                         }
                                     )
                                 }
