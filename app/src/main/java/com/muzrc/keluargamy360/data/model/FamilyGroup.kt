@@ -1,5 +1,8 @@
 package com.muzrc.keluargamy360.data.model
 
+import com.google.firebase.firestore.IgnoreExtraProperties
+
+@IgnoreExtraProperties
 data class FamilyGroup(
     val familyId: String = "",
     val familyName: String = "",
@@ -9,5 +12,5 @@ data class FamilyGroup(
     val wrappedMasterKey: String = "",
     val keyIv: String = "",
     val keySalt: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = 0L
 )

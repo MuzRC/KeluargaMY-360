@@ -6,6 +6,7 @@ on:
       - main
     paths-ignore:
       - 'version.json'
+      - 'firestore.rules'
       - 'docs/**'
       - 'README.md'
       - '**/*.md'
@@ -251,9 +252,20 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # 10. Kemaskini & Push version.json Secara Automatik ke Repo (Selamat Rebase)
+      # 10. Kemaskini & Push version.json Secara Automatik ke Repo (Bersih Rebase & Anti-Konflik)
       - name: 10. Kemaskini version.json di GitHub
         run: |
+          # Pulihkan semua fail berjejak (app/build.gradle.kts & gradle-wrapper.properties)
+          # serta buang fail wrapper sementara tanpa menyentuh clean_notes.txt atau app/build/
+          git checkout -- .
+          rm -f gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar app/google-services.json release.keystore
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Tarik perubahan terkini terlebih dahulu sebelum menjana version.json
+          git pull --rebase --autostash origin "${{ github.ref_name }}"
+
           python3 - << 'EOF'
           import json, os
 
@@ -278,17 +290,15 @@ jobs:
               f.write("\n")
           EOF
 
-          # Pulihkan fail build.gradle.kts & bersihkan fail sementara supaya git pull --rebase tidak gagal
-          rm -f clean_notes.txt release_notes.md app/google-services.json release.keystore
-          git checkout -- app/build.gradle.kts
+          rm -f clean_notes.txt release_notes.md
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add version.json
           if ! git diff --staged --quiet; then
             git commit -m "chore: kemaskini version.json ke v${APP_VERSION} (build ${VERSION_CODE}) [skip ci]"
-            git pull --rebase origin "${{ github.ref_name }}"
-            git push origin "HEAD:${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}" || (
+              git pull --rebase --autostash -X theirs origin "${{ github.ref_name }}" &&
+              git push origin "HEAD:${{ github.ref_name }}"
+            )
           fi
 
       # 11. Simpan APK & R8 Mapping ke Artifacts
