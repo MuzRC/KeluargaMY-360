@@ -1,6 +1,6 @@
 {
-  "latestVersion": "2.3.0",
-  "versionCode": 230,
-  "releaseNotes": "- Peningkatan tahap keselamatan data peribadi anda bagi melindungi maklumat keluarga dengan lebih baik.\n- Penambahbaikan pada fungsi amaran SOS untuk memastikan deringan kecemasan beroperasi dengan lebih lancar dan pantas.\n- Memperbaiki masalah sistem notifikasi agar pesanan penting sampai kepada anda tanpa terlepas.",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.3.0/KeluargaMY360-v2.3.0-signed.apk"
+  "latestVersion": "2.3.2",
+  "versionCode": 232,
+  "releaseNotes": "- Prestasi peta kini lebih lancar dan pantas ketika digunakan.\n- Penambahbaikan pada sistem pengesanan kawasan (geofence) agar berfungsi lebih baik setiap kali aplikasi mula dibuka.\n- Paparan muka pada papan pemuka kini lebih kemas dan selesa untuk dilihat.",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.3.2/KeluargaMY360-v2.3.2-signed.apk"
 }
