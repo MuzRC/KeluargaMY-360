@@ -1,32 +1,27 @@
 ================================================================
 STATUS & REKOD KERJA — KeluargaMY-360
-Kemaskini Terakhir: 2026-12-25 (Fasa 2C — Fasa 2 Lengkap)
+Kemaskini Terakhir: 2026-12-25 (Fasa 4 Lengkap — Siap Push Bersama Fasa 3A + 3B)
 ================================================================
 
 [SUDAH DILAKSANAKAN]
 - Fasa 1 (1A + Hotfix + 1B): Enjin kemas kini APK tahan skrin mati, penerima statik DOWNLOAD_COMPLETE, pengesahan integriti APK, anti-install freeze, notifikasi BAL Android 10-15, integrasi penuh UI (AppNavigation & MainDashboardScreen), serta pecahan panduan AI ke folder docs/. Binaan Release APK Fasa 1 LULUS.
-- Fasa 2A (Servis Penjejakan 24/7, Penerima Statik & Saluran Keselamatan):
-  * AndroidManifest.xml, NotificationSoundHelper.kt, ActivityTransitionReceiver.kt (baharu), LocationTrackingService.kt, BootReceiver.kt, GeofenceReceiver.kt, docs/struktur.txt.
-- Fasa 2B (Repositori Lokasi, Barisan Luar Talian, Diagnostik & Jarak Jalan):
-  * LocationRepository.kt, OfflineRouteQueueHelper.kt, AppDiagnosticLogHelper.kt, RoadDistanceHelper.kt.
-- Fasa 2C (Workflow Auto-Run CI/CD & Optimasi R8/ProGuard/Gradle):
-  * .github/workflows/build-apk.yml:
-    - Tambah pencetus auto-run pada push ke main dengan paths-ignore (version.json, docs/**, README.md, **/*.md, **/*.txt) sambil mengekalkan workflow_dispatch (elak loop binaan bot).
-    - Tambah concurrency (cancel-in-progress: false) supaya binaan berturutan teratur dan tidak bertembung tag/release.
-    - Aktifkan cache: 'gradle' pada setup-java untuk mempercepatkan masa binaan.
-    - Guna pemboleh ubah env selamat + trap pembersihan bagi google-services.json dan release.keystore serta semakan keselamatan kewujudan APK sebelum tandatangan.
-    - Pulihkan app/build.gradle.kts dan bersihkan fail sementara sebelum git pull --rebase & git push version.json pada Langkah 10 (elak ralat unstaged changes / non-fast-forward).
-    - Muat naik sekali fail R8 mapping.txt ke Artifacts (14 hari) bersama APK bertandatangan.
-  * gradle.properties:
-    - Naikkan memori JVM kepada -Xmx4096m -XX:MaxMetaspaceSize=1024m dan aktifkan org.gradle.parallel=true serta org.gradle.caching=true bagi binaan R8 + Compose + MapLibre yang lebih pantas dan stabil.
-  * app/proguard-rules.pro:
-    - Kekalkan R8 Full Mode (sudah aktif melalui isMinifyEnabled/isShrinkResources dalam app/build.gradle.kts), tambah SourceFile + LineNumberTable + -renamesourcefileattribute SourceFile bagi jejak stacktrace bersih, serta tapis log nyahpepijat android.util.Log (v/d/i) dalam binaan release.
+- Fasa 2 (2A + 2B + 2C): Kestabilan GPS 24/7, penerima eksplisit ActivityTransitionReceiver patuh Android 14/15, pembaikan anchor tidur panjang & kiraan perjalanan, anti-duplikasi sejarah Firestore (ID tetap), barisan luar talian kalis VPN, log diagnostik atomik, optimasi R8/Gradle & workflow auto-run. Binaan Release APK v2.2.8 LULUS hingga Langkah 9 (ralat Langkah 10 dibaiki dalam Fasa 3A).
+- Fasa 3 (3A + 3B — Audit 17 Pusingan):
+  * Hotfix CI Langkah 10 (.github/workflows/build-apk.yml): Pulihkan fail berjejak (git checkout -- .) & buang fail wrapper sementara sebelum git pull --rebase --autostash + tulis version.json + cubaan semula -X theirs, serta tambah firestore.rules ke paths-ignore.
+  * Peraturan Firestore (firestore.rules): Ketatkan users/{userId} & families/{familyId}, sokong allow update pada history/{docId} + penampan 6 hari bagi pembersihan 7 hari, tambah isOwnerTransferringAndLeaving() & invarian ownerId dalam memberIds, had ahli maks 30.
+  * Model, Kripto & Storan (User.kt, FamilyGroup.kt, CryptoHelper.kt, SecureStorage.kt): @IgnoreExtraProperties + @get/@set:PropertyName("isCharging"), kekalkan PBKDF2_ITERATIONS = 65536, kosongkan kunci/PIN dalam memori, serta pemulihan Keystore dua tahap selamat Direct Boot tanpa deadlock.
+  * Repositori (AuthRepository.kt, FamilyRepository.kt): Had masa rangkaian, sandaran Source.CACHE, Source.SERVER anti-tindih familyId, lindungi akaun Auth yatim, tambah clearFcmToken(), PBKDF2 di Dispatchers.Default, transaksi atomik db.runTransaction bagi leaveFamily()/removeMemberFromFamily() dengan serahan ownerId.
+- Fasa 4 (Kecemasan SOS, FCM, Deringan Peranti & Navigasi Log Keluar — Audit 22 Pusingan):
+  * DeviceRingerHelper.kt: Kunci synchronized penuh & pembilang sesi kalis perlumbaan pemasa 15s (Dispatchers.Default), penapisan dedup 3s (direset pada stopRinging()), simpan & pulih volum asal penggera hanya jika benar-benar diubah (asingkan try/catch DND), sandaran bunyi 3 lapis (Alarm -> Ringtone -> Notification), isLooping API 28+ sebelum play(), AudioFocusRequest AUDIOFOCUS_GAIN_TRANSIENT, VibrationAttributes.USAGE_ALARM API 33+, PARTIAL_WAKE_LOCK non-reference-counted 17s, dan hentian bersih getaran + audio + volum dalam stopRinging().
+  * StopRingingReceiver.kt: Penerima dalaman (exported=false) bagi butang "Hentikan Deringan" dan sapuan notifikasi (setDeleteIntent) untuk mematikan bunyi/getaran serta memadam kad notifikasi berkaitan tanpa notification trampoline.
+  * MyFirebaseMessagingService.kt: Baiki pepijat kritikal POST_NOTIFICATIONS Android 10-12 (kawal API 33+), bunyikan deringan SEBELUM semakan kebenaran notifikasi bagi RING_DEVICE/SOS/CRASH, normalisasi cap masa Unix saat/milisaat & ambang basi berasingan (5m dering / 30m SOS), tapis pengguna log keluar/penghantar sendiri/keluarga berbeza (selamat Direct Boot), BigTextStyle + VISIBILITY_PUBLIC + setSilent(true) elak gema, ID notifikasi terasing (19401 & julat 20000-69999), serta syncCurrentToken() + SetOptions.merge() kalis log keluar & tanpa GMS.
+  * CrashAlertBus.kt: Kekalkan 100% tandatangan awam asal, tambah tempoh bertenang 15s (SystemClock.elapsedRealtime) dan auto-tamat keadaan basi 90s berasaskan ID sesi.
+  * AppNavigation.kt: Semakan kemas kini selari tanpa menyekat skrin mula, penyelarasan token FCM automatik, ketatkan padanan familyId tempatan semasa log masuk (bersihkan kunci sesi tidak sepadan), pengekodan Uri.encode bagi laluan unlock_family, serta satukan aliran performSignOut() (henti deringan + GPS + clearFcmToken 1.5s + clearSession + signOut).
+  * AndroidManifest.xml: Daftar StopRingingReceiver (exported=false), tambah launchMode="singleTop" pada MainActivity, dan tambah default_notification_channel_id = keluargamy360_sos bagi mesej FCM latar belakang.
 
 [SEDANG DILAKSANAKAN]
-- Fasa 2A, 2B, dan 2C semuanya telah siap dijana.
-- Menunggu pengguna mengekstrak ketiga-tiga zip mengikut turutan (2A -> 2B -> 2C), pull rebase, dan push sekali gus ke GitHub untuk mencetuskan binaan auto-run Release APK.
+- Fasa 3A, Fasa 3B, dan Fasa 4 semuanya sudah siap dijana.
+- Menunggu pengguna mengekstrak Fasa 3A -> Fasa 3B -> Fasa 4, push sekali jalan ke GitHub untuk ujian binaan Release APK penuh (termasuk Langkah 10), serta menerbitkan firestore.rules baharu di Firebase Console.
 
 [DALAM PERANCANGAN]
-- Fasa 3: Audit & pembaikan Keselamatan Data & Peraturan Firebase (firestore.rules, CryptoHelper.kt, SecureStorage.kt, AuthRepository.kt, FamilyRepository.kt).
-- Fasa 4: Audit & pembaikan Kecemasan SOS & Deringan Peranti (MyFirebaseMessagingService.kt, DeviceRingerHelper.kt, CrashAlertBus.kt).
 - Fasa 5: Audit & pembaikan Prestasi Peta, Pendaftaran Semula Geofence & Pengalaman UI (MapScreen.kt, MapViewModel.kt, MapMarkerHelper.kt, MemberCard.kt, PlacesScreen.kt).

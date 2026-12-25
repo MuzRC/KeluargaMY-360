@@ -30,9 +30,15 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.KeluargaMY360">
 
+        <!-- Saluran Notifikasi Lalai FCM apabila Aplikasi Tidak Aktif di Latar Belakang -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="keluargamy360_sos" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="portrait"
             android:theme="@style/Theme.KeluargaMY360">
             <intent-filter>
@@ -67,6 +73,12 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+
+        <!-- Penerima Dalaman Hentikan Deringan Kecemasan daripada Notifikasi -->
+        <receiver
+            android:name=".service.StopRingingReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <!-- Penerima Geofence (Masuk/Keluar Zon Selamat) -->
         <receiver

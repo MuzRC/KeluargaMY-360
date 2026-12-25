@@ -1,5 +1,6 @@
 package com.muzrc.keluargamy360.ui.navigation
 
+import android.net.Uri
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +29,7 @@ import com.muzrc.keluargamy360.data.local.SecureStorage
 import com.muzrc.keluargamy360.data.repository.AuthRepository
 import com.muzrc.keluargamy360.data.repository.FamilyRepository
 import com.muzrc.keluargamy360.service.LocationTrackingService
+import com.muzrc.keluargamy360.service.MyFirebaseMessagingService
 import com.muzrc.keluargamy360.ui.auth.AuthViewModel
 import com.muzrc.keluargamy360.ui.auth.LoginScreen
 import com.muzrc.keluargamy360.ui.auth.RegisterScreen
@@ -38,13 +40,17 @@ import com.muzrc.keluargamy360.ui.map.MapViewModel
 import com.muzrc.keluargamy360.util.ApkDownloadState
 import com.muzrc.keluargamy360.util.ApkUpdateInstaller
 import com.muzrc.keluargamy360.util.AppUpdateInfo
+import com.muzrc.keluargamy360.util.DeviceRingerHelper
 import com.muzrc.keluargamy360.util.UpdateChecker
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 @Composable
 fun AppNavigation() {
     val context = LocalContext.current
     val navController = rememberNavController()
+    val signOutScope = rememberCoroutineScope()
 
     val secureStorage = remember { SecureStorage(context) }
     val authRepository = remember { AuthRepository() }
@@ -53,25 +59,58 @@ fun AppNavigation() {
     var startDestination by remember { mutableStateOf<String?>(null) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showInstallPermDialog by remember { mutableStateOf(false) }
+    var isSigningOut by remember { mutableStateOf(false) }
     val apkDownloadState by ApkUpdateInstaller.downloadState.collectAsState()
 
+    fun performSignOut() {
+        if (isSigningOut) return
+        isSigningOut = true
+
+        // Hentikan deringan, GPS, dan cache token serta-merta apabila pengguna menekan log keluar
+        DeviceRingerHelper.stopRinging()
+        LocationTrackingService.stop(context)
+        MyFirebaseMessagingService.clearLocalTokenCache()
+
+        signOutScope.launch {
+            try {
+                if (authRepository.currentUser != null) {
+                    withTimeoutOrNull(1_500L) {
+                        authRepository.clearFcmToken()
+                    }
+                }
+                secureStorage.clearSession()
+                authRepository.signOut()
+                navController.navigate("login") {
+                    popUpTo(0) { inclusive = true }
+                }
+            } finally {
+                isSigningOut = false
+            }
+        }
+    }
+
+    // Semak kemas kini secara selari supaya sambungan GitHub yang perlahan tidak menyekat skrin mula
     LaunchedEffect(Unit) {
         availableUpdate = UpdateChecker.checkForUpdate()
+    }
 
+    LaunchedEffect(Unit) {
         val firebaseUser = authRepository.currentUser
         if (firebaseUser == null) {
             secureStorage.clearSession()
+            MyFirebaseMessagingService.clearLocalTokenCache()
             startDestination = "login"
         } else {
+            MyFirebaseMessagingService.syncCurrentToken()
             val savedFamilyId = secureStorage.getFamilyId()
             val savedMasterKey = secureStorage.getFamilyMasterKey()
             if (!savedFamilyId.isNullOrBlank() && !savedMasterKey.isNullOrBlank()) {
                 startDestination = "map"
             } else {
                 val profile = authRepository.getCurrentUserProfile()
-                val existingFamilyId = profile?.familyId.orEmpty()
+                val existingFamilyId = profile?.familyId?.trim().orEmpty()
                 startDestination = if (existingFamilyId.isNotBlank()) {
-                    "unlock_family/$existingFamilyId"
+                    "unlock_family/${Uri.encode(existingFamilyId)}"
                 } else {
                     "family_lobby"
                 }
@@ -314,11 +353,23 @@ fun AppNavigation() {
             LoginScreen(
                 viewModel = authViewModel,
                 onLoginSuccess = { user ->
-                    val hasLocalKey = !secureStorage.getFamilyId().isNullOrBlank() &&
-                            !secureStorage.getFamilyMasterKey().isNullOrBlank()
+                    MyFirebaseMessagingService.syncCurrentToken()
+
+                    val userFamilyId = user.familyId.trim()
+                    val savedFamilyId = secureStorage.getFamilyId()?.trim()
+                    val savedMasterKey = secureStorage.getFamilyMasterKey()
+                    val hasMatchingLocalKey = userFamilyId.isNotBlank() &&
+                        savedFamilyId == userFamilyId &&
+                        !savedMasterKey.isNullOrBlank()
+
+                    // Bersihkan sebarang sesi tempatan jika tidak sepadan dengan akaun yang baru log masuk
+                    if (!hasMatchingLocalKey) {
+                        secureStorage.clearSession()
+                    }
+
                     val dest = when {
-                        hasLocalKey -> "map"
-                        user.familyId.isNotBlank() -> "unlock_family/${user.familyId}"
+                        hasMatchingLocalKey -> "map"
+                        userFamilyId.isNotBlank() -> "unlock_family/${Uri.encode(userFamilyId)}"
                         else -> "family_lobby"
                     }
                     navController.navigate(dest) {
@@ -336,6 +387,8 @@ fun AppNavigation() {
             RegisterScreen(
                 viewModel = authViewModel,
                 onRegisterSuccess = {
+                    secureStorage.clearSession()
+                    MyFirebaseMessagingService.syncCurrentToken()
                     navController.navigate("family_lobby") {
                         popUpTo("login") { inclusive = true }
                     }
@@ -357,22 +410,15 @@ fun AppNavigation() {
                 viewModel = familyViewModel,
                 onUnlocked = {
                     navController.navigate("map") {
-                        popUpTo("unlock_family/$familyId") { inclusive = true }
+                        popUpTo("unlock_family/{familyId}") { inclusive = true }
                     }
                 },
                 onSwitchFamily = {
                     navController.navigate("family_lobby") {
-                        popUpTo("unlock_family/$familyId") { inclusive = true }
+                        popUpTo("unlock_family/{familyId}") { inclusive = true }
                     }
                 },
-                onSignOut = {
-                    LocationTrackingService.stop(context)
-                    secureStorage.clearSession()
-                    authRepository.signOut()
-                    navController.navigate("login") {
-                        popUpTo(0) { inclusive = true }
-                    }
-                }
+                onSignOut = { performSignOut() }
             )
         }
 
@@ -385,14 +431,7 @@ fun AppNavigation() {
                         popUpTo("family_lobby") { inclusive = true }
                     }
                 },
-                onSignOut = {
-                    LocationTrackingService.stop(context)
-                    secureStorage.clearSession()
-                    authRepository.signOut()
-                    navController.navigate("login") {
-                        popUpTo(0) { inclusive = true }
-                    }
-                }
+                onSignOut = { performSignOut() }
             )
         }
 
@@ -402,14 +441,7 @@ fun AppNavigation() {
             }
             MainDashboardScreen(
                 mapViewModel = mapViewModel,
-                onSignOut = {
-                    LocationTrackingService.stop(context)
-                    secureStorage.clearSession()
-                    authRepository.signOut()
-                    navController.navigate("login") {
-                        popUpTo(0) { inclusive = true }
-                    }
-                }
+                onSignOut = { performSignOut() }
             )
         }
     }
