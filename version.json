@@ -1,6 +1,6 @@
 {
-  "latestVersion": "2.3.2",
-  "versionCode": 232,
-  "releaseNotes": "- Prestasi peta kini lebih lancar dan pantas ketika digunakan.\n- Penambahbaikan pada sistem pengesanan kawasan (geofence) agar berfungsi lebih baik setiap kali aplikasi mula dibuka.\n- Paparan muka pada papan pemuka kini lebih kemas dan selesa untuk dilihat.",
-  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.3.2/KeluargaMY360-v2.3.2-signed.apk"
+  "latestVersion": "2.3.4",
+  "versionCode": 234,
+  "releaseNotes": "- Fasa 6: Pemantapan Manifest OEM, utiliti teras & skrin Auth/Keluarga",
+  "downloadUrl": "https://github.com/MuzRC/KeluargaMY-360/releases/download/v2.3.4/KeluargaMY360-v2.3.4-signed.apk"
 }
